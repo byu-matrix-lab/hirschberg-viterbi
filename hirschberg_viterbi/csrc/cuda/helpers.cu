@@ -215,17 +215,22 @@ namespace hirschberg_viterbi {
         task_t* p;
         uint8_t* mem_pool;
         size_t mem_size; // could be size_t instead
+        bool pad_both_sides;
+
+        __host__ __device__
+        size_t size_per_row() const {
+            return ((size_t)p->max_width + (pad_both_sides ? 4 : 2))*sizeof(scalar_t);
+        }
 
         __host__ __device__
         operator size_t() const {
             size_t ans;
             if constexpr (tag == alignment_type::viterbi) {
-                ans = (p->max_width + 2)*sizeof(scalar_t)*2 + backtrack_t::needed_size(p->logits_right - p->logits_left, p->max_width);
+                ans = size_per_row()*2 + backtrack_t::needed_size(p->logits_right - p->logits_left, p->max_width);
             } else {
                 // in hirschberg_viterbi
-                ans = (p->max_width + 2)*sizeof(scalar_t)*4;
+                ans = size_per_row()*4;
             }
-            // pruned ones will need more padding here
 
             // align up to next cache line
             ans = (ans + size_t{127}) & ~size_t{127};
@@ -241,25 +246,18 @@ namespace hirschberg_viterbi {
             assert(value + (size_t)(*this) <= mem_size);
 
             uint8_t* allocation = mem_pool + value;
+            size_t row_size = size_per_row();
 
+            p->cur_probs = (scalar_t*)allocation + 2;
+            p->prev_probs = (scalar_t*)(allocation + row_size) + 2;
             if constexpr (tag == alignment_type::viterbi) {
-                size_t size_per_row = (p->max_width + 2)*sizeof(scalar_t);
-
-                p->cur_probs = (scalar_t*)(allocation) + 2;
-                p->prev_probs = (scalar_t*)(allocation + size_per_row) + 2;
-                p->data1 = (void*)(allocation + size_per_row*2);
+                p->data1 = allocation + row_size*2;
                 p->data2 = nullptr;
-
             } else {
-                // in hirschberg_viterbi
-                size_t size_per_row = (p->max_width + 2)*sizeof(scalar_t);
-
-                p->cur_probs = (scalar_t*)(allocation) + 2;
-                p->prev_probs = (scalar_t*)(allocation + size_per_row) + 2;
-
-                // important that these two are right padded instead of left padded
-                p->data1 = (void*)(allocation + size_per_row*2);
-                p->data2 = (void*)(allocation + size_per_row*3);
+                // Backward rows always have right padding.
+                int left_padding = pad_both_sides ? 2 : 0;
+                p->data1 = (scalar_t*)(allocation + row_size*2) + left_padding;
+                p->data2 = (scalar_t*)(allocation + row_size*3) + left_padding;
             }
             return *this;
         }
@@ -272,11 +270,12 @@ namespace hirschberg_viterbi {
         task_t* tasks;
         uint8_t* mem_pool;
         size_t mem_size;
+        bool pad_both_sides; // TODO: make this a compile time arg instead
 
         __host__ __device__
         MemoryRef<task_t, tag, backtrack_t> operator()(size_t index) const {
             // is this safe?
-            return {tasks + index, mem_pool, mem_size};
+            return {tasks + index, mem_pool, mem_size, pad_both_sides};
         }
     };
 
@@ -289,7 +288,7 @@ namespace hirschberg_viterbi {
     >;
 
     template<typename task_t, alignment_type tag, typename backtrack_t>
-    void reshard_memory(task_pool<task_t>* tasks, uint8_t* mem_pool, size_t mem_size, int n) {
+    void reshard_memory(task_pool<task_t>* tasks, uint8_t* mem_pool, size_t mem_size, int n, bool pad_both_sides) {
         // add path where it copies the size from device if not included
         assert(n != -1);
 
@@ -299,7 +298,7 @@ namespace hirschberg_viterbi {
         using maker_t = MakeMemoryRef<task_t, tag, backtrack_t>;
 
         // // d_tasks points to the first task in device memory.
-        iterator_t it(thrust::counting_iterator<size_t>{0}, maker_t{tasks->data(), mem_pool, mem_size});
+        iterator_t it(thrust::counting_iterator<size_t>{0}, maker_t{tasks->data(), mem_pool, mem_size, pad_both_sides});
 
         auto err = cub::DeviceScan::ExclusiveSum(mem_pool, mem_size, it, it, n);
 
@@ -313,7 +312,7 @@ namespace hirschberg_viterbi {
         using maker_t = MakeMemoryRef<task_t, tag, backtrack_t>;
 
         // // d_tasks points to the first task in device memory.
-        iterator_t it(thrust::counting_iterator<size_t>{0}, maker_t{(task_t*)nullptr, (uint8_t*)nullptr, 0});
+        iterator_t it(thrust::counting_iterator<size_t>{0}, maker_t{nullptr, nullptr, 0, false});
 
         size_t ans = 0;
 
@@ -332,7 +331,8 @@ namespace hirschberg_viterbi {
         task_pool<alignment_task<double, int32_t>>* tasks,
         uint8_t* mem_pool,
         size_t mem_size,
-        int n);
+        int n,
+        bool pad_both_sides);
 
     template void reshard_memory<
             alignment_task<float, int32_t>,
@@ -341,7 +341,8 @@ namespace hirschberg_viterbi {
         task_pool<alignment_task<float, int32_t>>* tasks,
         uint8_t* mem_pool,
         size_t mem_size,
-        int n);
+        int n,
+        bool pad_both_sides);
 
     template void reshard_memory<
             alignment_task<double, int32_t>,
@@ -349,7 +350,8 @@ namespace hirschberg_viterbi {
         task_pool<alignment_task<double, int32_t>>* tasks,
         uint8_t* mem_pool,
         size_t mem_size,
-        int n);
+        int n,
+        bool pad_both_sides);
 
     template void reshard_memory<
             alignment_task<float, int32_t>,
@@ -357,7 +359,8 @@ namespace hirschberg_viterbi {
         task_pool<alignment_task<float, int32_t>>* tasks,
         uint8_t* mem_pool,
         size_t mem_size,
-        int n);
+        int n,
+        bool pad_both_sides);
 
     template size_t compute_reshard_memory_space<
             alignment_task<double, int32_t>,

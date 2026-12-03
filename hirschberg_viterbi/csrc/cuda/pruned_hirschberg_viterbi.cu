@@ -1,23 +1,629 @@
 // Copyright (c) 2026 Lawry Sorenson
 // SPDX-License-Identifier: MIT
 
-#include <torch/csrc/stable/accelerator.h>
-#include <torch/csrc/stable/library.h>
-#include <torch/csrc/stable/ops.h>
-#include <torch/csrc/stable/tensor.h>
-#include <torch/headeronly/core/ScalarType.h>
-#include <torch/headeronly/macros/Macros.h>
+#include <cmath>
+#include <numeric>
+#include <cuda/std/utility>
 
-#include <torch/csrc/stable/c/shim.h>
+#include "../helpers.h"
+#include "helpers.cuh"
 
-#include <cuda.h>
-#include <cuda_runtime.h>
-
-using torch::stable::Tensor;
-
-using namespace std;
+using torch::headeronly::ScalarType;
+using torch::headeronly::DeviceType;
 
 namespace hirschberg_viterbi {
+
+    constexpr int PRUNED_WARP_BLOCK_THREADS = 128;
+
+    struct pruning_bounds {
+        int2* rows;
+        int duration;
+
+        // Scan lower bounds backward and upper bounds forward in the same buffer.
+        __device__ int lower(int time) const { return rows[duration-1-time].x; }
+        __device__ int upper(int time) const { return rows[time].y; }
+    };
+
+    struct pruning_parameters {
+        int n;
+        double var_rat;
+        double stds;
+        int dels;
+        int inser;
+        double padding;
+    };
+
+    __device__ int2 get_bounds_cuda(
+        int i, int n, int duration, double var_rat, double stds,
+        int num_dels, int num_inser, double padding) {
+
+        int curn = max(1, n-num_dels+num_inser);
+        double mean = (double)duration / curn;
+        double var = var_rat * mean * mean;
+
+        int left = 0;
+        if (num_dels < i-1) {
+            int curi = i-num_dels;
+            double comb_var = var / (1.0 / curi + 1.0 / (curn-curi));
+            double margin = fmax(padding, stds * sqrt(comb_var));
+            // maybe just use multiply and add?
+            left = ceil(fmax(0.0, __dadd_rn(__dmul_rn(mean, curi), -margin)));
+        }
+
+        int right = duration;
+        if (num_dels < n-1-i) {
+            int curi = i+num_inser;
+            double comb_var = var / (1.0 / curi + 1.0 / (curn-curi));
+            double margin = fmax(padding, stds * sqrt(comb_var));
+            right = fmin((double)duration, __dadd_rn(__dmul_rn(mean, curi), margin));
+        }
+
+        return make_int2(left, right);
+    }
+
+    __global__ void _initialize_bounds_kernel(int2* rows, int duration, int text_len) {
+        int time = blockIdx.x * blockDim.x + threadIdx.x;
+        if (time < duration) rows[time] = make_int2(text_len, -1);
+    }
+
+    __global__ void _calculate_bounds_kernel(
+        int2* rows, int duration, int n, double var_rat, double stds,
+        int dels, int inser, double padding) {
+
+        int ci = blockIdx.x * blockDim.x + threadIdx.x;
+        if (ci >= n) return;
+
+        int2 bounds = get_bounds_cuda(ci+1, n+1, duration-1, var_rat, stds, dels, inser, padding);
+        atomicMin(&rows[duration-1-bounds.y].x, 2*ci);
+        atomicMax(&rows[bounds.x].y, 2*ci+3); // exclusive upper bound
+    }
+
+    struct scan_bounds_op {
+        __host__ __device__ int2 operator()(int2 a, int2 b) const {
+            return make_int2(min_op{}(a.x, b.x), max_op{}(a.y, b.y));
+        }
+    };
+
+    size_t compute_bounds_scan_space(pruning_bounds bounds) {
+        size_t scan_size = 0;
+        STD_CUDA_CHECK(cub::DeviceScan::InclusiveScan(
+            nullptr, scan_size, bounds.rows, bounds.rows, scan_bounds_op{}, bounds.duration));
+        return scan_size;
+    }
+
+    void calculate_bounds_cuda(
+        pruning_bounds bounds, pruning_parameters params, uint8_t* mem_pool, size_t mem_size) {
+
+        int duration = bounds.duration;
+        int n = params.n;
+        _initialize_bounds_kernel<<<(duration-1)/256+1, 256>>>(bounds.rows, duration, 2*n+1);
+        STD_CUDA_CHECK(cudaGetLastError());
+        _calculate_bounds_kernel<<<(n-1)/256+1, 256>>>(
+            bounds.rows, duration, n, params.var_rat, params.stds, params.dels, params.inser, params.padding);
+        STD_CUDA_CHECK(cudaGetLastError());
+        STD_CUDA_CHECK(cub::DeviceScan::InclusiveScan(
+            mem_pool, mem_size, bounds.rows, bounds.rows, scan_bounds_op{}, duration));
+    }
+
+    template<typename scalar_t>
+    __device__ void _pruned_initialize_rows(scalar_t* cur_probs, scalar_t* prev_probs) {
+        constexpr scalar_t mask_val = -std::numeric_limits<scalar_t>::infinity();
+        cur_probs[-2] = cur_probs[-1] = mask_val;
+        prev_probs[-2] = prev_probs[-1] = mask_val;
+        cur_probs[0] = 0;
+        cur_probs[1] = cur_probs[2] = mask_val;
+    }
+
+    template<bool record_backedges, typename scalar_t, typename target_t>
+    __device__ void _pruned_viterbi_row(
+        const alignment_task<scalar_t, target_t>& task, int time,
+        scalar_t* cur_probs, const scalar_t* prev_probs,
+        int left, int width, int prev_left, int prev_width, int direction,
+        int work_ind, int threads_per_task, bool pad_right = true) {
+
+        constexpr scalar_t mask_val = -std::numeric_limits<scalar_t>::infinity();
+        int shift = left-prev_left;
+
+        // Limit the row once. Every predecessor in the loop fits within the
+        // previous row or its two masked entries on either side.
+        int cstart = min(width, max(0, -shift-(direction == -1 ? 2 : 0)));
+        int cend = prev_width
+                 ? max(cstart, min(width, prev_width-shift+(direction == 1 ? 2 : 0)))
+                 : cstart;
+
+        for (int ci=work_ind; ci<cstart; ci+=threads_per_task) cur_probs[ci] = mask_val;
+        for (int ci=cend+work_ind; ci<width+(pad_right ? 2 : 0); ci+=threads_per_task) cur_probs[ci] = mask_val;
+
+        auto logits_view = task.logits_ptr + time*task.logits_stride;
+        const target_t* text = task.text + left;
+        for (int ci=cstart+work_ind; ci<cend; ci+=threads_per_task) {
+            auto prev = prev_probs + (ci+shift);
+            scalar_t val = prev[0];
+            uint8_t back = 0;
+            if (prev[-direction] > val) {
+                val = prev[-direction];
+                if constexpr (record_backedges) back = 1;
+            }
+            if (prev[-2*direction] > val && text[ci] != text[ci-2*direction]) {
+                val = prev[-2*direction];
+                if constexpr (record_backedges) back = 2;
+            }
+            cur_probs[ci] = val == mask_val ? mask_val : val + logits_view[text[ci]];
+            if constexpr (record_backedges) {
+                bt_full_byte_device backedges{task.max_width, (uint8_t*)task.data1};
+                backedges.set(time-task.logits_left, ci, back);
+            }
+        }
+    }
+
+    template<int direction, bool single_warp_align, bool record_backedges, typename scalar_t, typename target_t>
+    __device__ scalar_t* _pruned_viterbi_pass(
+        const alignment_task<scalar_t, target_t>& task, pruning_bounds bounds,
+        scalar_t* cur_probs, scalar_t* prev_probs, int first, int end) {
+
+        int prev_left = direction == 1 ? task.text_left : task.text_right-1;
+        int prev_width = 1;
+        int work_ind = single_warp_align ? threadIdx.x % warpSize : threadIdx.x;
+        int threads_per_task = single_warp_align ? warpSize : blockDim.x;
+        if (work_ind == 0) _pruned_initialize_rows(cur_probs, prev_probs);
+        if constexpr (single_warp_align) __syncwarp();
+        else __syncthreads();
+
+        for (int time=first; time!=end; time+=direction) {
+            cuda::std::swap(cur_probs, prev_probs);
+            int left = max(task.text_left, bounds.lower(time));
+            int right = min(task.text_right, bounds.upper(time));
+            int width = max(0, right-left);
+            _pruned_viterbi_row<record_backedges>(
+                task, time, cur_probs, prev_probs, left, width, prev_left, prev_width,
+                direction, work_ind, threads_per_task);
+
+            if constexpr (single_warp_align) __syncwarp();
+            else __syncthreads();
+            if constexpr (std::is_same_v<scalar_t, float> && RESCALE_MAX_FREQ!=-1) {
+                if (time % RESCALE_MAX_FREQ == 0) {
+                    if constexpr (single_warp_align) cuda_rescale_max<scalar_t, PRUNED_WARP_BLOCK_THREADS, true>(cur_probs, width);
+                    else cuda_rescale_max_dispatch<scalar_t>(cur_probs, width, blockDim.x);
+                }
+            }
+            prev_left = left;
+            prev_width = width;
+        }
+        return cur_probs;
+    }
+
+    template<typename scalar_t, typename target_t, bool single_warp_align = false>
+    __global__ __launch_bounds__(1024) void _pruned_normal_viterbi_kernel(
+        task_pool<alignment_task<scalar_t, target_t>>* pool, pruning_bounds bounds) {
+
+        int threads_per_task = single_warp_align ? warpSize : blockDim.x;
+        int tasks_per_block = blockDim.x / threads_per_task;
+        int task_ind = blockIdx.x * tasks_per_block + threadIdx.x / threads_per_task;
+        int work_ind = threadIdx.x % threads_per_task;
+        if (task_ind >= pool->num_tasks) return;
+
+        auto& task = pool->data()[task_ind];
+        if (task.logits_left == task.logits_right) return;
+
+        constexpr scalar_t mask_val = -std::numeric_limits<scalar_t>::infinity();
+        auto cur_probs = _pruned_viterbi_pass<1, single_warp_align, true>(
+            task, bounds, task.cur_probs, task.prev_probs, task.logits_left, task.logits_right);
+        if (work_ind != 0) return;
+
+        int last = task.logits_right-1;
+        int left = max(task.text_left, bounds.lower(last));
+        int right = min(task.text_right, bounds.upper(last));
+        int cur = task.text_right-1;
+        scalar_t best = mask_val;
+
+        // The last state must be able to transition to the right endpoint.
+        for (int step=0; step<=2; ++step) {
+            int state = task.text_right-1-step;
+            if (state < left || state >= right) continue;
+            if (step == 2 && task.text[state] == task.text[task.text_right-1]) continue;
+            if (cur_probs[state-left] > best) {
+                best = cur_probs[state-left];
+                cur = state;
+            }
+        }
+
+        bt_full_byte_device backedges{task.max_width, (uint8_t*)task.data1};
+        for (int time=task.logits_right; --time >= task.logits_left;) {
+            task.ans[time] = cur;
+            cur -= backedges.get(time-task.logits_left, cur-max(task.text_left, bounds.lower(time)));
+        }
+    }
+
+    template<typename scalar_t, typename target_t>
+    __global__ __launch_bounds__(1024) void _pruned_hirschberg_viterbi_prework_kernel(
+        task_pool<alignment_task<scalar_t, target_t>>* pool, pruning_bounds bounds) {
+
+        int task_ind = blockIdx.x / 2;
+        if (task_ind >= pool->num_tasks) return;
+        auto& task = pool->data()[task_ind];
+
+        int logits_left = task.logits_left, logits_right = task.logits_right;
+        int split = logits_left + (logits_right-logits_left-1)/2;
+        if (blockIdx.x % 2 == 0) {
+            _pruned_viterbi_pass<1, false, false>(
+                task, bounds, task.cur_probs, task.prev_probs, logits_left, split+1);
+        } else {
+            _pruned_viterbi_pass<-1, false, false>(
+                task, bounds, (scalar_t*)task.data1, (scalar_t*)task.data2, logits_right-1, split-1);
+        }
+    }
+
+    constexpr int PRUNED_NUM_STEPS_PER_CALL = 32;
+    constexpr int PRUNED_MAX_ASSIGN_PER_BLOCK = 512;
+
+    template<typename scalar_t, typename target_t>
+    __global__ void _pruned_segmented_initialization_kernel(
+        task_pool<alignment_task<scalar_t, target_t>>* pool) {
+
+        auto& task = pool->data()[blockIdx.x];
+
+        // Initialize the virtual endpoint row and the padding of the rolling rows.
+        if (blockIdx.y == 0) {
+            _pruned_initialize_rows(task.cur_probs, task.prev_probs);
+        } else {
+            _pruned_initialize_rows((scalar_t*)task.data1, (scalar_t*)task.data2);
+        }
+    }
+
+    template<typename scalar_t, typename target_t>
+    __global__ void _pruned_segmented_advance_kernel(
+        task_pool<alignment_task<scalar_t, target_t>>* pool, pruning_bounds bounds, int past_steps) {
+
+        auto& task = pool->data()[blockIdx.x];
+
+        bool forward = blockIdx.y == 0;
+        int direction = forward ? 1 : -1;
+        int logits_left = task.logits_left, logits_right = task.logits_right;
+        int split = logits_left + (logits_right-logits_left-1)/2;
+        int first = forward ? logits_left+past_steps : logits_right-1-past_steps;
+        int num_steps = min(PRUNED_NUM_STEPS_PER_CALL, (split-first)*direction+1);
+        if (num_steps <= 0) return;
+
+        int last = first + (num_steps-1)*direction;
+        int last_left = max(task.text_left, bounds.lower(last));
+        int last_right = min(task.text_right, bounds.upper(last));
+        if (last_left >= last_right) return;
+
+        int threads_per_split = blockDim.x;
+        int num_splits = gridDim.z;
+        int num_chunks = (last_right-last_left+threads_per_split-1) / threads_per_split;
+        int chunks_per_split = (num_chunks+num_splits-1) / num_splits;
+        int offset_per_split = threads_per_split * chunks_per_split;
+        int start = last_left + blockIdx.z*offset_per_split;
+        int end = min(last_right, start+offset_per_split);
+        if (start >= end) return;
+
+        constexpr int buffer_size = PRUNED_MAX_ASSIGN_PER_BLOCK + 2*(PRUNED_NUM_STEPS_PER_CALL-1) + 4;
+        __shared__ scalar_t buf1[buffer_size];
+        __shared__ scalar_t buf2[buffer_size];
+
+        constexpr scalar_t mask_val = -std::numeric_limits<scalar_t>::infinity();
+        if (threadIdx.x < 2) {
+            buf1[threadIdx.x] = mask_val;
+            buf2[threadIdx.x] = mask_val;
+        }
+
+        scalar_t* cur_probs = forward ? task.cur_probs : (scalar_t*)task.data1;
+        scalar_t* prev_probs = forward ? task.prev_probs : (scalar_t*)task.data2;
+        if (past_steps / PRUNED_NUM_STEPS_PER_CALL % 2 != 0) cuda::std::swap(cur_probs, prev_probs);
+        scalar_t* result = prev_probs;
+        prev_probs = cur_probs;
+
+        int prev_left = forward ? task.text_left : task.text_right-1;
+        int prev_width = 1;
+        if (past_steps) {
+            int time = first-direction;
+            prev_left = max(task.text_left, bounds.lower(time));
+            prev_width = max(0, min(task.text_right, bounds.upper(time))-prev_left);
+        }
+
+        for (int step=0, time=first; step<num_steps; ++step, time+=direction) {
+            // Each earlier row covers the states that can reach this segment's final row.
+            int extra = 2*(num_steps-1-step);
+            int left = max(bounds.lower(time), max(task.text_left, start-(forward ? extra : 0)));
+            int right = min(bounds.upper(time), min(task.text_right, end+(forward ? 0 : extra)));
+            int width = max(0, right-left);
+            bool final_step = step == num_steps-1;
+            cur_probs = final_step ? result + (left-last_left) : (step%2 == 0 ? buf1 : buf2) + 2;
+            // Only the last segment owns the right padding of the global row.
+            bool pad_right = !final_step || end == last_right;
+            _pruned_viterbi_row<false>(
+                task, time, cur_probs, prev_probs, left, width, prev_left, prev_width,
+                direction, threadIdx.x, threads_per_split, pad_right);
+
+            __syncthreads();
+            prev_probs = cur_probs;
+            prev_left = left;
+            prev_width = width;
+        }
+    }
+
+    template<typename scalar_t, typename target_t>
+    __global__ __launch_bounds__(1024) void _pruned_rescale_max_for_segmented(
+        task_pool<alignment_task<scalar_t, target_t>>* pool, pruning_bounds bounds, int past_steps) {
+
+        auto& task = pool->data()[blockIdx.x];
+
+        bool forward = blockIdx.y == 0;
+        int logits_left = task.logits_left, logits_right = task.logits_right;
+        int split = logits_left + (logits_right-logits_left-1)/2;
+        int time = forward ? logits_left+past_steps-1 : logits_right-past_steps;
+        if (forward ? time > split : time < split) return;
+
+        bool parity = past_steps / PRUNED_NUM_STEPS_PER_CALL % 2 == 0;
+        scalar_t* probs = forward ? (parity ? task.cur_probs : task.prev_probs)
+                                 : (scalar_t*)(parity ? task.data1 : task.data2);
+        int left = max(task.text_left, bounds.lower(time));
+        int right = min(task.text_right, bounds.upper(time));
+        cuda_rescale_max<scalar_t, 1024, false>(probs, max(0, right-left));
+    }
+
+    template<typename scalar_t, typename target_t>
+    void _pruned_segmented_hirschberg_viterbi_prework(
+        task_pool<alignment_task<scalar_t, target_t>>* pool, pruning_bounds bounds,
+        int num_tasks, int max_time_width, int num_sms, int max_text_width) {
+
+        int num_blocks = std::min(num_sms / std::gcd(num_sms, 2*num_tasks), 4*num_sms / (2*num_tasks));
+        num_blocks = std::max(1, num_blocks);
+        int num_threads = 128;
+        int max_steps = (max_time_width+2)>>1;
+        int min_chunks = (std::min<int64_t>(max_text_width, 2LL*max_time_width+3) + PRUNED_MAX_ASSIGN_PER_BLOCK-1)
+                         / PRUNED_MAX_ASSIGN_PER_BLOCK;
+        int split_blocks = min_chunks + (num_blocks - min_chunks%num_blocks)%num_blocks;
+
+        _pruned_segmented_initialization_kernel<scalar_t, target_t><<<dim3(num_tasks, 2), 1>>>(pool);
+        STD_CUDA_CHECK(cudaGetLastError());
+
+        for (int step=0; step<max_steps;) {
+            _pruned_segmented_advance_kernel<scalar_t, target_t><<<dim3(num_tasks, 2, split_blocks), num_threads>>>(
+                pool, bounds, step);
+            STD_CUDA_CHECK(cudaGetLastError());
+            step += PRUNED_NUM_STEPS_PER_CALL;
+
+            if constexpr (std::is_same_v<scalar_t, float> && RESCALE_MAX_FREQ!=-1) {
+                static_assert(RESCALE_MAX_FREQ % PRUNED_NUM_STEPS_PER_CALL == 0);
+                if (step % RESCALE_MAX_FREQ == 0) {
+                    _pruned_rescale_max_for_segmented<scalar_t, target_t><<<dim3(num_tasks, 2), 1024>>>(pool, bounds, step);
+                    STD_CUDA_CHECK(cudaGetLastError());
+                }
+            }
+        }
+    }
+
+    template<typename scalar_t, typename target_t, int parity_steps = 1>
+    __global__ __launch_bounds__(1024) void _pruned_hirschberg_viterbi_postwork_kernel(
+        task_pool<alignment_task<scalar_t, target_t>>* in_pool,
+        task_pool<alignment_task<scalar_t, target_t>>* out_pool, pruning_bounds bounds) {
+
+        int task_ind = blockIdx.x;
+        if (task_ind >= in_pool->num_tasks) return;
+
+        auto& task = in_pool->data()[task_ind];
+        int text_left = task.text_left, text_right = task.text_right;
+        int logits_left = task.logits_left, logits_right = task.logits_right;
+        int split = logits_left + (logits_right-logits_left-1)/2;
+
+        constexpr scalar_t mask_val = -std::numeric_limits<scalar_t>::infinity();
+        using psi = cuda::std::pair<scalar_t, int>;
+        int left = max(text_left, bounds.lower(split));
+        int right = min(text_right, bounds.upper(split));
+        auto logits_view = task.logits_ptr + split*task.logits_stride;
+        auto cur_left_probs = (split+1-logits_left+parity_steps-1)/parity_steps%2 == 0 ? task.cur_probs : task.prev_probs;
+        auto cur_right_probs = (scalar_t*)((logits_right-split+parity_steps-1)/parity_steps%2 == 0 ? task.data1 : task.data2);
+        psi local{mask_val, -left};
+        for (int ci=threadIdx.x; ci<right-left; ci+=blockDim.x) {
+            if (cur_left_probs[ci] == mask_val || cur_right_probs[ci] == mask_val) continue;
+            scalar_t cur = cur_left_probs[ci] + cur_right_probs[ci] - logits_view[task.text[left+ci]];
+            // On ties, choose the first state as in the CPU split.
+            local = max_op{}(local, {cur, -(left+ci)});
+        }
+
+        using BlockReduceT = cub::BlockReduce<psi, 1024>;
+        __shared__ typename BlockReduceT::TempStorage temp_storage;
+        psi block_max = BlockReduceT(temp_storage).Reduce(local, max_op{});
+
+        if (threadIdx.x == 0) {
+            if (task_ind == 0) out_pool->num_tasks = 2*in_pool->num_tasks;
+
+            int pivot = -block_max.second;
+            task.ans[split] = pivot;
+
+            out_pool->data()[2*task_ind] = {
+                .logits_ptr = task.logits_ptr,
+                .logits_stride = task.logits_stride,
+                .text = task.text,
+                .ans = task.ans,
+                .logits_left = logits_left,
+                .logits_right = split,
+                .text_left = text_left,
+                .text_right = pivot+1,
+                .max_width = pivot+1-text_left,
+            };
+
+            out_pool->data()[2*task_ind+1] = {
+                .logits_ptr = task.logits_ptr,
+                .logits_stride = task.logits_stride,
+                .text = task.text,
+                .ans = task.ans,
+                .logits_left = split+1,
+                .logits_right = logits_right,
+                .text_left = pivot,
+                .text_right = text_right,
+                .max_width = text_right-pivot,
+            };
+        }
+    }
+
+    template<typename scalar_t, typename target_t>
+    void _pruned_normal_viterbi_helper(
+        const Tensor& logits, target_t* text, target_t* ans,
+        int logits_right, int text_right, pruning_bounds bounds, pruning_parameters params) {
+
+        using task_t = alignment_task<scalar_t, target_t>;
+        using pool_t = task_pool<task_t>;
+
+        int max_width = text_right;
+        size_t step = ((size_t)max_width+4) * sizeof(scalar_t);
+        size_t mem_needed = 2*sizeof(task_t) + 2*step + bt_full_byte_device::needed_size(logits_right, max_width);
+        mem_needed = std::max(mem_needed, compute_bounds_scan_space(bounds));
+        auto device_holder = make_cuda_unique<uint8_t>(mem_needed);
+        calculate_bounds_cuda(bounds, params, device_holder.get(), mem_needed);
+
+        auto* pool = (pool_t*)device_holder.get();
+        auto* data = device_holder.get() + 2*sizeof(task_t);
+
+        pool_t seed_pool{.num_tasks = 1, .capacity = 1};
+        task_t task{
+            .logits_ptr = logits.const_data_ptr<scalar_t>(),
+            .logits_stride = logits.stride(0),
+            .text = text,
+            .ans = ans,
+            .logits_left = 0,
+            .logits_right = logits_right,
+            .text_left = 0,
+            .text_right = text_right,
+            .max_width = max_width,
+            .cur_probs = (scalar_t*)data + 2,
+            .prev_probs = (scalar_t*)(data + step) + 2,
+            .data1 = data + 2*step,
+            .data2 = nullptr,
+        };
+
+        STD_CUDA_CHECK(cudaMemcpy(pool, &seed_pool, sizeof(pool_t), cudaMemcpyHostToDevice));
+        STD_CUDA_CHECK(cudaMemcpy(pool->data(), &task, sizeof(task_t), cudaMemcpyHostToDevice));
+
+        int num_threads = clamp((max_width + 31)&~int{31}, 32, 1024);
+        _pruned_normal_viterbi_kernel<scalar_t, target_t><<<1, num_threads>>>(pool, bounds);
+        STD_CUDA_CHECK(cudaGetLastError());
+        STD_CUDA_CHECK(cudaStreamSynchronize(nullptr));
+    }
+
+    template<typename scalar_t, typename target_t>
+    void _pruned_hirschberg_helper(
+        const Tensor& logits, target_t* text, target_t* ans,
+        int logits_right, int text_right, pruning_bounds bounds, pruning_parameters params) {
+
+        using task_t = alignment_task<scalar_t, target_t>;
+        using pool_t = task_pool<task_t>;
+        using backtrack_t = bt_full_byte_device;
+
+        int num_sms = 0;
+        STD_CUDA_CHECK(cudaDeviceGetAttribute(&num_sms, cudaDevAttrMultiProcessorCount, logits.get_device_index()));
+        int max_tasks = compute_max_tasks(logits_right);
+        size_t mem_per_task_pool = ((size_t)max_tasks+1) * sizeof(task_t);
+        // One state of overlap between tasks and two padding entries on each side.
+        size_t mem_per_text_cut = ((size_t)text_right + 5*(size_t)max_tasks) * sizeof(scalar_t);
+        // A leaf can move two states per frame and two to its right endpoint.
+        size_t backtrack_size = backtrack_t::needed_size(logits_right, 2*(15+1)+1);
+        size_t branching_tasks = 128*(size_t)max_tasks + std::max(mem_per_text_cut*4, mem_per_text_cut*2 + backtrack_size);
+        branching_tasks = std::max(branching_tasks, compute_reshard_memory_space<task_t, alignment_type::viterbi, backtrack_t>(max_tasks));
+        branching_tasks = std::max(branching_tasks, compute_reshard_memory_space<task_t, alignment_type::hirschberg_viterbi>(max_tasks));
+        branching_tasks = std::max(branching_tasks, compute_bounds_scan_space(bounds));
+
+        auto device_holder = make_cuda_unique<uint8_t>(2*mem_per_task_pool + 128 + branching_tasks);
+        auto* data = device_holder.get();
+        auto* cur_pool = (pool_t*)data;
+        auto* next_pool = (pool_t*)(data + mem_per_task_pool);
+        data += 2*mem_per_task_pool;
+        align_up_address(data);
+
+        calculate_bounds_cuda(bounds, params, data, branching_tasks);
+
+        pool_t seed_pool{.num_tasks = 1, .capacity = max_tasks};
+        task_t task{
+            .logits_ptr = logits.const_data_ptr<scalar_t>(),
+            .logits_stride = logits.stride(0),
+            .text = text,
+            .ans = ans,
+            .logits_left = 0,
+            .logits_right = logits_right,
+            .text_left = 0,
+            .text_right = text_right,
+            .max_width = text_right,
+        };
+
+        STD_CUDA_CHECK(cudaMemcpy(cur_pool, &seed_pool, sizeof(pool_t), cudaMemcpyHostToDevice));
+        STD_CUDA_CHECK(cudaMemcpy(cur_pool->data(), &task, sizeof(task_t), cudaMemcpyHostToDevice));
+
+        constexpr int tasks_per_block = PRUNED_WARP_BLOCK_THREADS / 32;
+        int num_tasks = 1;
+        for (int width=logits_right; width>15; width>>=1) {
+            reshard_memory<task_t, alignment_type::hirschberg_viterbi>(cur_pool, data, branching_tasks, num_tasks, true);
+            if (2*num_tasks < num_sms) {
+                _pruned_segmented_hirschberg_viterbi_prework<scalar_t, target_t>(
+                    cur_pool, bounds, num_tasks, width, num_sms, text_right);
+                _pruned_hirschberg_viterbi_postwork_kernel<scalar_t, target_t, PRUNED_NUM_STEPS_PER_CALL><<<num_tasks, 1024>>>(
+                    cur_pool, next_pool, bounds);
+            } else {
+                _pruned_hirschberg_viterbi_prework_kernel<scalar_t, target_t><<<2*num_tasks, 1024>>>(cur_pool, bounds);
+                STD_CUDA_CHECK(cudaGetLastError());
+                _pruned_hirschberg_viterbi_postwork_kernel<scalar_t, target_t><<<num_tasks, 1024>>>(cur_pool, next_pool, bounds);
+            }
+            STD_CUDA_CHECK(cudaGetLastError());
+            num_tasks *= 2;
+            swap(cur_pool, next_pool);
+        }
+
+        reshard_memory<task_t, alignment_type::viterbi, backtrack_t>(cur_pool, data, branching_tasks, num_tasks, true);
+        int num_blocks = (num_tasks+tasks_per_block-1) / tasks_per_block;
+        _pruned_normal_viterbi_kernel<scalar_t, target_t, true><<<num_blocks, PRUNED_WARP_BLOCK_THREADS>>>(cur_pool, bounds);
+        STD_CUDA_CHECK(cudaGetLastError());
+        STD_CUDA_CHECK(cudaStreamSynchronize(nullptr));
+    }
+
+    template<alignment_type type>
+    Tensor pruned_viterbi_cuda_impl(
+        const Tensor& log_probs, const Tensor& targets, int32_t blank,
+        double var_rat, double confidence, double accuracy,
+        double precision, double recall, double silence, double padding) {
+
+        pruning_check(var_rat, confidence, accuracy, precision, recall, silence, padding);
+
+        const torch::stable::accelerator::DeviceGuard device_guard(log_probs.get_device_index());
+        auto [text_holder, text_len, cont_log_probs, ans] =
+            common_setup<DeviceType::CUDA, int32_t>(log_probs, targets, blank);
+
+        int duration = cont_log_probs.size(0);
+        int n = targets.size(0);
+        if (precision == -1) precision = accuracy;
+        if (recall == -1) recall = accuracy;
+        recall -= silence;
+        pruning_parameters params{
+            .n = n,
+            .var_rat = var_rat,
+            .stds = sqrt(2) * xsf::cephes::erfcinv((1-confidence) / n),
+            .dels = (int)ceil(n * (1-precision)),
+            .inser = (int)ceil(n * precision * (1 / recall-1)),
+            .padding = padding,
+        };
+
+        auto rows = make_cuda_unique<int2>(duration);
+
+        auto text = text_holder.mutable_data_ptr<int32_t>()+2;
+        pruning_bounds bounds{rows.get(), duration};
+        auto run = [&]<typename scalar_t>() {
+            if constexpr (type == alignment_type::viterbi) {
+                _pruned_normal_viterbi_helper<scalar_t, int32_t>(
+                    cont_log_probs, text, ans.mutable_data_ptr<int32_t>(), duration, text_len, bounds, params);
+            } else {
+                _pruned_hirschberg_helper<scalar_t, int32_t>(
+                    cont_log_probs, text, ans.mutable_data_ptr<int32_t>(), duration, text_len, bounds, params);
+            }
+        };
+
+        if (log_probs.scalar_type() == ScalarType::Double) {
+            run.template operator()<double>();
+        } else {
+            run.template operator()<float>();
+        }
+
+        return ans;
+    }
 
     Tensor pruned_viterbi_cuda(
         const Tensor& log_probs,
@@ -30,9 +636,8 @@ namespace hirschberg_viterbi {
         const double recall = -1.0,
         const double silence = 0.03,
         const double padding = 375.0) {
-        STD_TORCH_CHECK(false, "CUDA alignment has not been implemented yet. Please move tensors to cpu.");
-
-        return log_probs;
+        return pruned_viterbi_cuda_impl<alignment_type::viterbi>(
+            log_probs, targets, blank, var_rat, confidence, accuracy, precision, recall, silence, padding);
     }
 
     Tensor pruned_hirschberg_viterbi_cuda(
@@ -46,10 +651,9 @@ namespace hirschberg_viterbi {
         const double recall = -1.0,
         const double silence = 0.03,
         const double padding = 375.0,
-        const int64_t soft_mem_limit=1000LL) {
-        STD_TORCH_CHECK(false, "CUDA alignment has not been implemented yet. Please move tensors to cpu.");
-
-        return log_probs;
+        const int64_t /*soft_mem_limit*/ = 1000LL) {
+        return pruned_viterbi_cuda_impl<alignment_type::hirschberg_viterbi>(
+            log_probs, targets, blank, var_rat, confidence, accuracy, precision, recall, silence, padding);
     }
 
     STABLE_TORCH_LIBRARY_IMPL(hirschberg_viterbi, CUDA, m) {

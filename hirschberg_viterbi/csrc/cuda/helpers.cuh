@@ -212,7 +212,9 @@ namespace hirschberg_viterbi {
     }
 
     template<typename task_t, alignment_type tag, typename backtrack_t = void>
-    void reshard_memory(task_pool<task_t>* tasks, uint8_t* mem_pool, size_t mem_size, int n = -1);
+    void reshard_memory(
+        task_pool<task_t>* tasks, uint8_t* mem_pool, size_t mem_size,
+        int n = -1, bool pad_both_sides = false);
 
     template<typename task_t, alignment_type tag, typename backtrack_t = void>
     size_t compute_reshard_memory_space(int n);
