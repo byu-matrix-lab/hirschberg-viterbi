@@ -27,6 +27,10 @@ using namespace std;
 
 namespace hirschberg_viterbi {
 
+    __host__ __device__ inline int reachable_text_width(int max_width, int steps) {
+        return cuda::std::min<int64_t>(max_width, 2LL*steps+1);
+    }
+
     template<typename backtrack_t, typename scalar_t, typename target_t, bool single_warp_align = false>
     __global__ __launch_bounds__(1024) void _normal_viterbi_kernel(
         // TODO: switch this to the task pool setup as well
@@ -263,11 +267,12 @@ namespace hirschberg_viterbi {
             scalar_t* cur_left_probs = task.cur_probs;
             scalar_t* prev_probs = task.prev_probs;
 
-            for (int i=work_ind-2;i<max_width;i+=threads_per_task) cur_left_probs[i] = mask_val;
+            // Both buffers stay masked beyond the expanding reachable range.
+            for (int i=work_ind-2;i<max_width;i+=threads_per_task) {
+                cur_left_probs[i] = prev_probs[i] = mask_val;
+            }
 
             if (threadIdx.x == 2) {
-                prev_probs[-2] = prev_probs[-1] = mask_val;
-                // same thread as above, so this should be fine to be overwritten
                 cur_left_probs[0] = 0;
             }
 
@@ -277,7 +282,8 @@ namespace hirschberg_viterbi {
             for(int time=logits_left; time <= split; ++time, logits_view+=logits_stride) {
                 cuda::std::swap(cur_left_probs, prev_probs);
 
-                for (int ci=work_ind;ci<max_width;ci+=threads_per_task) {
+                int reachable_width = reachable_text_width(max_width, time-logits_left+1);
+                for (int ci=work_ind;ci<reachable_width;ci+=threads_per_task) {
                     scalar_t& val=cur_left_probs[ci];
                     val = prev_probs[ci];
 
@@ -292,7 +298,7 @@ namespace hirschberg_viterbi {
 
                 // if float shift max to 0 for numerical stability on long inputs
                 if constexpr (std::is_same_v<scalar_t, float> && RESCALE_MAX_FREQ!=-1) {
-                    if (time % RESCALE_MAX_FREQ == 0) cuda_rescale_max_dispatch<scalar_t>(cur_left_probs, max_width, threads_per_task);
+                    if (time % RESCALE_MAX_FREQ == 0) cuda_rescale_max_dispatch<scalar_t>(cur_left_probs, reachable_width, threads_per_task);
                 }
             }
 
@@ -302,12 +308,11 @@ namespace hirschberg_viterbi {
             scalar_t* cur_right_probs = (scalar_t*)task.data1;
             scalar_t* prev_probs = (scalar_t*)task.data2;
 
-            for (int i=work_ind;i<max_width+2;i+=threads_per_task) cur_right_probs[i] = mask_val;
-            // which warp should set these (ideally same that sets cur_right_probs first)
-            // that way there is no race condition here
+            for (int i=work_ind;i<max_width+2;i+=threads_per_task) {
+                cur_right_probs[i] = prev_probs[i] = mask_val;
+            }
             if ((max_width-1)%threads_per_task == work_ind) {
                 cur_right_probs[max_width-1] = 0;
-                prev_probs[max_width] = prev_probs[max_width+1] = mask_val;
             }
 
             __syncthreads();
@@ -317,7 +322,9 @@ namespace hirschberg_viterbi {
                 cuda::std::swap(cur_right_probs, prev_probs);
                 logits_view-=logits_stride;
 
-                for (int ci=work_ind;ci<max_width;ci+=threads_per_task) {
+                int reachable_width = reachable_text_width(max_width, logits_right-time);
+                int start = max_width-reachable_width;
+                for (int ci=start+work_ind;ci<max_width;ci+=threads_per_task) {
                     scalar_t& val=cur_right_probs[ci];
                     val = prev_probs[ci];
 
@@ -332,7 +339,7 @@ namespace hirschberg_viterbi {
 
                 // if float shift max to 0 for numerical stability on long inputs
                 if constexpr (std::is_same_v<scalar_t, float> && RESCALE_MAX_FREQ!=-1) {
-                    if (time % RESCALE_MAX_FREQ == 0) cuda_rescale_max_dispatch<scalar_t>(cur_right_probs, max_width, threads_per_task);
+                    if (time % RESCALE_MAX_FREQ == 0) cuda_rescale_max_dispatch<scalar_t>(cur_right_probs+start, reachable_width, threads_per_task);
                 }
             }
         }
@@ -375,13 +382,12 @@ namespace hirschberg_viterbi {
             int start = split_ind*offset_per_split - 2;
             int end = cuda::std::min(max_width, offset_per_split*(split_ind+1)-2);
 
-            for (int i=start+work_ind;i<end;i+=threads_per_split) cur_left_probs[i] = mask_val;
+            for (int i=start+work_ind;i<end;i+=threads_per_split) {
+                cur_left_probs[i] = prev_probs[i] = mask_val;
+            }
 
-            // TODO: check this logic
             // it needs to be the thread that sets cur_left_probs[0]
             if (split_ind == 0 && work_ind == 2) {
-                prev_probs[-2] = prev_probs[-1] = mask_val;
-                // same thread as above, so this should be fine to be overwritten
                 cur_left_probs[0] = 0;
             }
 
@@ -394,12 +400,13 @@ namespace hirschberg_viterbi {
             int start = split_ind*offset_per_split;
             int end = cuda::std::min(max_width+2, offset_per_split*(split_ind+1));
 
-            for (int i=start+work_ind;i<end;i+=threads_per_split) cur_right_probs[i] = mask_val;
+            for (int i=start+work_ind;i<end;i+=threads_per_split) {
+                cur_right_probs[i] = prev_probs[i] = mask_val;
+            }
 
             // should be the same thread that sets cur_right_probs[max_width-1] above
             if (split_ind == (max_width-1)/offset_per_split && (max_width-1)%threads_per_split == work_ind) {
                 cur_right_probs[max_width-1] = 0;
-                prev_probs[max_width] = prev_probs[max_width+1] = mask_val;
             }
         }
     }
@@ -407,6 +414,8 @@ namespace hirschberg_viterbi {
     
     constexpr int NUM_STEPS_PER_CALL = 32;
     constexpr int MAX_ASSIGN_PER_BLOCK = 512;
+    constexpr int HIRSCHBERG_POSTWORK_THREADS = 128;
+    constexpr int HIRSCHBERG_LEAF_THREADS = 128;
     template<typename scalar_t, typename target_t>
     __global__ void _segmented_advance_kernel(
         task_pool<alignment_task<scalar_t, target_t>>* tasks,
@@ -441,16 +450,20 @@ namespace hirschberg_viterbi {
         
         int max_width = task.max_width;
 
-        // maybe div floor here for readability
-        int num_chunks = (max_width + threads_per_split - 1) / threads_per_split;
+        bool is_forward = blockIdx.y == 0;
+        int remaining = is_forward ? split+1-logits_left-past_steps : logits_right-split-past_steps;
+        if (remaining <= 0) return;
+
+        int num_steps_now = cuda::std::min(int{NUM_STEPS_PER_CALL}, remaining);
+        int reachable_width = reachable_text_width(max_width, past_steps+num_steps_now);
+        int origin = is_forward ? 0 : max_width-reachable_width;
+        int num_chunks = (reachable_width + threads_per_split - 1) / threads_per_split;
         int chunks_per_split = (num_chunks + num_splits - 1) / num_splits;
         int offset_per_split = threads_per_split * chunks_per_split;
 
-        int start = split_ind*offset_per_split;
-        int end = cuda::std::min(max_width, offset_per_split*(split_ind+1));
-
-        bool is_foward = blockIdx.y == 0;
-        if (start >= end || (is_foward?logits_left+past_steps>split:logits_right-past_steps<=split)) return;
+        int start = origin+split_ind*offset_per_split;
+        int end = cuda::std::min(origin+reachable_width, start+offset_per_split);
+        if (start >= end) return;
 
         int64_t logits_stride = task.logits_stride;
         const target_t* text = task.text + text_left;
@@ -475,7 +488,7 @@ namespace hirschberg_viterbi {
         // I don't like this division here
         bool parity = (past_steps/NUM_STEPS_PER_CALL)%2 == 0;
 
-        if (is_foward) {
+        if (is_forward) {
             // (and only two values are needed then)
             for (int i=work_ind;i<2*NUM_STEPS_PER_CALL;i+=threads_per_split) {
                 buf1[i] = mask_val;
@@ -487,9 +500,6 @@ namespace hirschberg_viterbi {
 
             scalar_t* buf1_ptr = buf1 - start + 2*NUM_STEPS_PER_CALL;
             scalar_t* buf2_ptr = buf2 - start + 2*NUM_STEPS_PER_CALL;
-
-            // step forward kernel
-            int num_steps_now = cuda::std::min(int{NUM_STEPS_PER_CALL}, split+1-logits_left-past_steps);
 
             const scalar_t* logits_view=task.logits_ptr+(logits_left+past_steps)*logits_stride;
             for(int time=logits_left + past_steps, extra=2*num_steps_now-2; time <= split && extra>=0; ++time, logits_view+=logits_stride, extra-=2) {
@@ -532,10 +542,6 @@ namespace hirschberg_viterbi {
             scalar_t* buf1_ptr = buf1 - start;
             scalar_t* buf2_ptr = buf2 - start;
             
-            // go slightly past the end
-
-            int num_steps_now = cuda::std::min(int{NUM_STEPS_PER_CALL}, logits_right-split-past_steps);
-
             const scalar_t* logits_view=task.logits_ptr+(logits_right-past_steps)*logits_stride;
             for(int time=logits_right-past_steps, extra=2*num_steps_now-2; --time >= split && extra>=0;extra-=2) {
                 logits_view-=logits_stride;
@@ -615,18 +621,12 @@ namespace hirschberg_viterbi {
         _segmented_initialization_kernel<scalar_t, target_t><<<dim3(num_tasks, 2, num_blocks), num_threads>>>(tasks);
         
         // split is double counted, and we round up, hence +2
-        int max_steps = max_time_width+2>>1;
+        int max_steps = (max_time_width+2)>>1;
 
-        // maybe take the min here based on the maximum steps possible as well
-        int min_chunks = (std::min(max_text_width, 2*max_time_width + 3) + MAX_ASSIGN_PER_BLOCK - 1) / MAX_ASSIGN_PER_BLOCK;
-
-        // round min_chunks up to the next multiple of num_blocks
-        int split_blocks = min_chunks + (num_blocks - min_chunks % num_blocks) % num_blocks;
-        
-        // step max_width times
         for (int step=0;step<max_steps;) {
-            // maybe multiple steps per kernel would be better
-            // consider how many blocks per task are needed here (maximum to either ensure occupancy or to fully divide the work so that it fits in shared memory)
+            int reachable_width = reachable_text_width(max_text_width, std::min(max_steps, step+NUM_STEPS_PER_CALL));
+            int min_chunks = (reachable_width + MAX_ASSIGN_PER_BLOCK-1) / MAX_ASSIGN_PER_BLOCK;
+            int split_blocks = min_chunks + (num_blocks-min_chunks%num_blocks)%num_blocks;
             _segmented_advance_kernel<scalar_t, target_t><<<dim3(num_tasks, 2, split_blocks), num_threads>>>(tasks, step);
             
             step+=NUM_STEPS_PER_CALL;
@@ -681,7 +681,7 @@ namespace hirschberg_viterbi {
             local = op(local, {cur, ci});
         }
 
-        using BlockReduceT = cub::BlockReduce<psi, 1024>;
+        using BlockReduceT = cub::BlockReduce<psi, HIRSCHBERG_POSTWORK_THREADS>;
         __shared__ typename BlockReduceT::TempStorage temp_storage;
         psi block_max = BlockReduceT(temp_storage).Reduce(local, op);
 
@@ -827,11 +827,14 @@ namespace hirschberg_viterbi {
             if (2* num_tasks < num_sms) {
                 _segmented_hirschberg_viterbi_prework<scalar_t, target_t>(cur_pool, num_tasks, width, num_sms, text_right);
                 
-                _hirshberg_viterbi_postwork_kernel<scalar_t, target_t, NUM_STEPS_PER_CALL><<<num_tasks, 1024>>>(cur_pool, next_pool);
+                _hirshberg_viterbi_postwork_kernel<scalar_t, target_t, NUM_STEPS_PER_CALL>
+                    <<<num_tasks, HIRSCHBERG_POSTWORK_THREADS>>>(cur_pool, next_pool);
             } else {
-                _hirshberg_viterbi_prework_kernel<scalar_t, target_t><<<2*num_tasks, 1024>>>(cur_pool);
+                int num_threads = width <= 1024 ? 256 : 1024;
+                _hirshberg_viterbi_prework_kernel<scalar_t, target_t><<<2*num_tasks, num_threads>>>(cur_pool);
                 
-                _hirshberg_viterbi_postwork_kernel<scalar_t, target_t, 1><<<num_tasks, 1024>>>(cur_pool, next_pool);
+                _hirshberg_viterbi_postwork_kernel<scalar_t, target_t, 1>
+                    <<<num_tasks, HIRSCHBERG_POSTWORK_THREADS>>>(cur_pool, next_pool);
             }
             num_tasks *= 2;
             
@@ -845,7 +848,10 @@ namespace hirschberg_viterbi {
         }
 
         reshard_memory<task_t, alignment_type::viterbi, backtrack_t>(cur_pool, data, branching_tasks, num_tasks);
-        _normal_viterbi_kernel<backtrack_t, scalar_t, target_t><<<num_tasks, 1024>>>(cur_pool);
+        constexpr int tasks_per_block = HIRSCHBERG_LEAF_THREADS / 32;
+        int num_blocks = (num_tasks+tasks_per_block-1) / tasks_per_block;
+        _normal_viterbi_kernel<backtrack_t, scalar_t, target_t, true>
+            <<<num_blocks, HIRSCHBERG_LEAF_THREADS>>>(cur_pool);
     }
 
     Tensor viterbi_cuda(
