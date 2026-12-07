@@ -104,7 +104,11 @@ namespace hirschberg_viterbi {
         for (int i=1;i<duration;++i) upper_bounds[i] = max(upper_bounds[i], upper_bounds[i-1]);
         for (int i=duration-1;i--;) lower_bounds[i] = min(lower_bounds[i], lower_bounds[i+1]);
 
-        for (int i=0;i<duration; ++i) assert(lower_bounds[i] < upper_bounds[i]);
+        for (int i=0;i<duration;++i) {
+            lower_bounds[i] = max<int64_t>(lower_bounds[i], 2LL*n-2LL*(duration-i));
+            upper_bounds[i] = min<int64_t>(upper_bounds[i], 2LL*(i+1)+1);
+            assert(lower_bounds[i] < upper_bounds[i]);
+        }
 
         return {std::move(lower_bounds), std::move(upper_bounds)};
     }
@@ -191,13 +195,16 @@ namespace hirschberg_viterbi {
             }
         }
 
+        int last = logits_right-1;
+        int left = lower_bounds[last], right = upper_bounds[last];
         int cur = text_right-1;
-        scalar_t* end_pointer = cur_probs + widths[logits_right-1];
-        scalar_t cur_val = end_pointer[-1];
-        if (end_pointer[-2] > cur_val) cur_val=end_pointer[-2],cur=text_right-2;
-        // this one is needed for hirschberg calls
-        assert (text_right > 0);
-        if (text[text_right-1]!=text[text_right-3] && end_pointer[-3] > cur_val) cur_val=end_pointer[-3],cur=text_right-3;
+        scalar_t cur_val = mask_val;
+        for (int step=0;step<=2;++step) {
+            int state = text_right-1-step;
+            if (state < left || state >= right) continue;
+            if (step == 2 && text[state] == text[text_right-1]) continue;
+            if (cur_probs[state-left] > cur_val) cur_val=cur_probs[state-left],cur=state;
+        }
 
         assert (cur_val != mask_val);
 
@@ -234,13 +241,17 @@ namespace hirschberg_viterbi {
             return;
         }
 
-        // TODO: consider recalculating bounds with each recursion
         int max_width = 0;
+        bool child = logits_left != 0 || logits_right != logits.size(0);
         for (int time=logits_left; time<logits_right; ++time) {
-            lower_bounds[time] = max(lower_bounds[time], text_left);
-            upper_bounds[time] = min(upper_bounds[time], text_right);
-            assert (lower_bounds[time] < upper_bounds[time]);
-            widths[time] = upper_bounds[time] - lower_bounds[time];
+            if (child) {
+                lower_bounds[time] = max<int64_t>(max(lower_bounds[time], text_left),
+                                                  text_right-1-2LL*(logits_right-time));
+                upper_bounds[time] = min<int64_t>(min(upper_bounds[time], text_right),
+                                                  text_left+2LL*(time-logits_left+1)+1);
+            }
+            widths[time] = upper_bounds[time]-lower_bounds[time];
+            assert (widths[time] > 0);
             max_width = max(max_width, widths[time]);
         }
 
@@ -469,7 +480,7 @@ namespace hirschberg_viterbi {
         int32_t max_width = 0;
 
         for (int i=0;i<T;++i) {
-            widths[i] = upper_bounds[i] - lower_bounds[i];
+            widths[i] = upper_bounds[i]-lower_bounds[i];
             max_width = max(max_width, widths[i]);
         }
         

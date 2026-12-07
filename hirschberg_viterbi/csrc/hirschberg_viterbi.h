@@ -13,7 +13,7 @@
 
 namespace hirschberg_viterbi {
 
-    template<typename backtrack_t, typename scalar_t, typename target_t>
+    template<typename backtrack_t, typename scalar_t, typename target_t, bool bounded = false>
     void _normal_viterbi_helper(
         const torch::stable::Tensor& logits,
         target_t* text,

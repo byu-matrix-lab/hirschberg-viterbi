@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Lawry Sorenson
 // SPDX-License-Identifier: MIT
 
+#include <algorithm>
 #include <type_traits>
 
 #include <Python.h>
@@ -20,7 +21,25 @@ using torch::headeronly::DeviceType;
 
 namespace hirschberg_viterbi {
 
-    template<typename backtrack_t, typename scalar_t, typename target_t>
+    struct text_window {
+        int left;
+        int right;
+    };
+
+    inline text_window reachable_window(int time, int logits_left, int logits_right, int width) {
+        // Each transition from a virtual endpoint advances by at most two states.
+        int left = std::max<int64_t>(0, width-1-2LL*(logits_right-time));
+        int right = std::min<int64_t>(width, 2LL*(time-logits_left+1)+1);
+        return {left, right};
+    }
+
+    template<typename scalar_t>
+    inline void mask_row_padding(scalar_t* row, int left, int right, scalar_t mask_val) {
+        // Moving windows can leave old scores just outside the current row.
+        row[left-2] = row[left-1] = row[right] = row[right+1] = mask_val;
+    }
+
+    template<typename backtrack_t, typename scalar_t, typename target_t, bool bounded>
     void _normal_viterbi_helper(
         const Tensor& logits,
         target_t* text,
@@ -40,16 +59,17 @@ namespace hirschberg_viterbi {
 
         backtrack_t backedges(logits_right - logits_left, max_width);
 
-        scalar_t* cur_probs = new scalar_t[2+max_width];
+        int row_size = max_width + (bounded ? 4 : 2);
+        scalar_t* cur_probs = new scalar_t[row_size];
         scalar_t* prev_probs;
         try {
-            prev_probs = new scalar_t[2+max_width];
+            prev_probs = new scalar_t[row_size];
         } catch (const std::bad_alloc& e) {
             delete[] cur_probs;
             throw;
         }
 
-        for (int i=0;i<max_width+2;++i) cur_probs[i] = mask_val;
+        for (int i=0;i<row_size;++i) cur_probs[i] = mask_val;
         prev_probs[0] = prev_probs[1] = mask_val;
         cur_probs[2] = 0;
 
@@ -60,8 +80,15 @@ namespace hirschberg_viterbi {
         const scalar_t* logits_view=logits_ptr+logits_left*logits_stride;
         for(int time=logits_left; time < logits_right; ++time, logits_view+=logits_stride) {
             std::swap(cur_probs, prev_probs);
-            
-            for (int ci=0;ci<max_width;++ci) {
+            int left = 0, right = max_width;
+            if constexpr (bounded) {
+                auto window = reachable_window(time, logits_left, logits_right, max_width);
+                left = window.left;
+                right = window.right;
+                mask_row_padding(cur_probs, left, right, mask_val);
+            }
+
+            for (int ci=left;ci<right;++ci) {
                 scalar_t& val=cur_probs[ci];
                 uint8_t back = 0;
                 val = prev_probs[ci];
@@ -76,7 +103,7 @@ namespace hirschberg_viterbi {
             
             // if float shift max to 0 for numerical stability on long inputs
             if constexpr (std::is_same_v<scalar_t, float> && RESCALE_MAX_FREQ!=-1) {
-                if (time % RESCALE_MAX_FREQ == 0) rescale_max(cur_probs, max_width);
+                if (time % RESCALE_MAX_FREQ == 0) rescale_max(cur_probs+left, right-left);
             }
         }
         text -= text_left;
@@ -118,8 +145,10 @@ namespace hirschberg_viterbi {
             return;
         }
 
-        if (backtrack_t::needed_size(logits_right-logits_left, text_right-text_left) <= soft_mem_limit) {
-            _normal_viterbi_helper<backtrack_t, scalar_t, target_t>(logits, text, ans, logits_left, logits_right, text_left, text_right);
+        int max_width = text_right-text_left;
+        if (backtrack_t::needed_size(logits_right-logits_left, max_width) <= soft_mem_limit) {
+            _normal_viterbi_helper<backtrack_t, scalar_t, target_t, true>(
+                logits, text, ans, logits_left, logits_right, text_left, text_right);
             return;
         }
         
@@ -129,20 +158,17 @@ namespace hirschberg_viterbi {
         // 64-bit to avoid potential overflow for audio past 17.4 hours
         int64_t logits_stride = logits.stride(0);
 
-        int max_width = text_right - text_left;
-
-        scalar_t* cur_left_probs = new scalar_t[2+max_width];
+        scalar_t* cur_left_probs = new scalar_t[4+max_width];
 
         scalar_t* prev_probs;
         try {
-            prev_probs = new scalar_t[2+max_width];
+            prev_probs = new scalar_t[4+max_width];
         } catch (const std::bad_alloc& e) {
             delete[] cur_left_probs;
             throw;
         }
 
-        for (int i=0;i<max_width+2;++i) cur_left_probs[i] = mask_val;
-        prev_probs[0] = prev_probs[1] = mask_val;
+        for (int i=0;i<max_width+4;++i) cur_left_probs[i] = mask_val;
         cur_left_probs[2] = 0;
 
         // for easier math now
@@ -157,7 +183,9 @@ namespace hirschberg_viterbi {
         for(int time=logits_left; time <= split; ++time, logits_view+=logits_stride) {
             std::swap(cur_left_probs, prev_probs);
 
-            for (int ci=0;ci<max_width;++ci) {
+            auto [left, right] = reachable_window(time, logits_left, logits_right, max_width);
+            mask_row_padding(cur_left_probs, left, right, mask_val);
+            for (int ci=left;ci<right;++ci) {
                 scalar_t& val=cur_left_probs[ci];
                 val = prev_probs[ci];
 
@@ -171,31 +199,31 @@ namespace hirschberg_viterbi {
 
             // if float shift max to 0 for numerical stability on long inputs
             if constexpr (std::is_same_v<scalar_t, float> && RESCALE_MAX_FREQ!=-1) {
-                if (time % RESCALE_MAX_FREQ == 0) rescale_max(cur_left_probs, max_width);
+                if (time % RESCALE_MAX_FREQ == 0) rescale_max(cur_left_probs+left, right-left);
             }
         }
 
-        prev_probs-=2;
         scalar_t* cur_right_probs;
         try {
-            cur_right_probs = new scalar_t[2+max_width];
+            cur_right_probs = new scalar_t[4+max_width];
         } catch (const std::bad_alloc& e) {
-            cur_left_probs-=2;
-            delete[] cur_left_probs;
-            delete[] prev_probs;
+            delete[] (cur_left_probs-2);
+            delete[] (prev_probs-2);
             throw;
         }
 
-        for (int i=0;i<max_width+2;++i) cur_right_probs[i] = mask_val;
+        for (int i=0;i<max_width+4;++i) cur_right_probs[i] = mask_val;
+        cur_right_probs+=2;
         cur_right_probs[max_width-1] = 0;
-        prev_probs[max_width] = prev_probs[max_width+1] = mask_val;
 
         logits_view=logits_ptr+logits_right*logits_stride;
         for (int time=logits_right;--time >= split;) {
             std::swap(cur_right_probs, prev_probs);
             logits_view-=logits_stride;
 
-            for (int ci=0;ci<max_width;++ci) {
+            auto [left, right] = reachable_window(time, logits_left, logits_right, max_width);
+            mask_row_padding(cur_right_probs, left, right, mask_val);
+            for (int ci=left;ci<right;++ci) {
                 scalar_t& val=cur_right_probs[ci];
                 val = prev_probs[ci];
 
@@ -208,15 +236,16 @@ namespace hirschberg_viterbi {
 
             // if float shift max to 0 for numerical stability on long inputs
             if constexpr (std::is_same_v<scalar_t, float> && RESCALE_MAX_FREQ!=-1) {
-                if (time % RESCALE_MAX_FREQ == 0) rescale_max(cur_right_probs, max_width);
+                if (time % RESCALE_MAX_FREQ == 0) rescale_max(cur_right_probs+left, right-left);
             }
         }
 
         assert (logits_view == logits_ptr+split*logits_stride);
 
-        int pivot=0;
+        auto [left, right] = reachable_window(split, logits_left, logits_right, max_width);
+        int pivot=left;
         scalar_t pivot_prob = mask_val;
-        for (int ci=0;ci<max_width;++ci) {
+        for (int ci=left;ci<right;++ci) {
             scalar_t cur = cur_left_probs[ci] + cur_right_probs[ci] - logits_view[text[ci]];
             if (cur > pivot_prob) pivot_prob = cur, pivot=ci;
         }
@@ -224,10 +253,9 @@ namespace hirschberg_viterbi {
 
         ans[split] = pivot;
         
-        cur_left_probs-=2;
-        delete[] cur_left_probs;
-        delete[] cur_right_probs;
-        delete[] prev_probs;
+        delete[] (cur_left_probs-2);
+        delete[] (cur_right_probs-2);
+        delete[] (prev_probs-2);
 
         text -= text_left;
 
