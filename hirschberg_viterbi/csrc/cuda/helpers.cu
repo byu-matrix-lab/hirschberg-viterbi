@@ -74,6 +74,7 @@ namespace hirschberg_viterbi {
 
         const auto stream = get_torch_cuda_stream(targets.get_device_index());
         add_blanks_kernel<target_t><<<num_blocks, 256, 0, stream>>>(ans, (target_t*)targ_view, n, blank);
+        STD_CUDA_KERNEL_LAUNCH_CHECK();
 
         n-=4;
 
@@ -143,10 +144,7 @@ namespace hirschberg_viterbi {
 
         const auto stream = get_torch_cuda_stream(targets.get_device_index());
         check_targets_kernel<target_t><<<1, 1024, 0, stream>>>(targ_pointer, targets.size(0), charset_size, blank, res_device_holder.get());
-
-        // TODO: propagate these error checkers through all of the cuda
-        const auto err = cudaGetLastError();
-        STD_TORCH_CHECK(err == cudaSuccess, "check_targets launch failed: ", cudaGetErrorString(err));
+        STD_CUDA_KERNEL_LAUNCH_CHECK();
 
         check_target_response res;
         copy_cuda(&res, res_device_holder.get(), cudaMemcpyDeviceToHost, stream);

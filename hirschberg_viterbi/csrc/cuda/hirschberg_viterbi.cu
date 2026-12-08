@@ -229,7 +229,7 @@ namespace hirschberg_viterbi {
         // 1024 hits the register limit for the sms (can we make it a bit smaller) - make small changes to optimize double usage
         int num_threads = clamp((text_right + 1 + 31)&~int{31}, 32, 1024);
         _normal_viterbi_kernel<backtrack_t, scalar_t, target_t><<<1, num_threads, 0, stream>>>(pool);
-        STD_CUDA_CHECK(cudaGetLastError());
+        STD_CUDA_KERNEL_LAUNCH_CHECK();
     }
 
     template<typename scalar_t, typename target_t>
@@ -609,6 +609,7 @@ namespace hirschberg_viterbi {
 
         // initialize the buffers
         _segmented_initialization_kernel<scalar_t, target_t><<<dim3(num_tasks, 2, num_blocks), config.segment_threads, 0, stream>>>(tasks);
+        STD_CUDA_KERNEL_LAUNCH_CHECK();
         
         // split is double counted, and we round up, hence +2
         int max_steps = (max_time_width+2)>>1;
@@ -619,6 +620,7 @@ namespace hirschberg_viterbi {
             int split_blocks = min_chunks + (num_blocks-min_chunks%num_blocks)%num_blocks;
             _segmented_advance_kernel<scalar_t, target_t, config.steps_per_call, config.max_assign_per_block>
                 <<<dim3(num_tasks, 2, split_blocks), config.segment_threads, 0, stream>>>(tasks, step);
+            STD_CUDA_KERNEL_LAUNCH_CHECK();
             
             step+=config.steps_per_call;
 
@@ -626,6 +628,7 @@ namespace hirschberg_viterbi {
                 if (step % RESCALE_MAX_FREQ < config.steps_per_call) {
                     // consider a device reduce operation if reasonable
                     _rescale_max_for_segmented<scalar_t, target_t, config.steps_per_call><<<dim3(num_tasks, 2, 1), 1024, 0, stream>>>(tasks, step);
+                    STD_CUDA_KERNEL_LAUNCH_CHECK();
                 }
             }
 
@@ -818,11 +821,14 @@ namespace hirschberg_viterbi {
                     _segmented_hirschberg_viterbi_prework<scalar_t, target_t, config>(cur_pool, num_tasks, width, num_sms, text_right, stream);
                     _hirshberg_viterbi_postwork_kernel<scalar_t, target_t, config.steps_per_call, config.postwork_threads>
                         <<<num_tasks, config.postwork_threads, 0, stream>>>(cur_pool, next_pool);
+                    STD_CUDA_KERNEL_LAUNCH_CHECK();
                 } else {
                     int prework_threads = width <= 1024 ? config.short_prework_threads : 1024;
                     _hirshberg_viterbi_prework_kernel<scalar_t, target_t><<<2*num_tasks, prework_threads, 0, stream>>>(cur_pool);
+                    STD_CUDA_KERNEL_LAUNCH_CHECK();
                     _hirshberg_viterbi_postwork_kernel<scalar_t, target_t, 1, config.postwork_threads>
                         <<<num_tasks, config.postwork_threads, 0, stream>>>(cur_pool, next_pool);
+                    STD_CUDA_KERNEL_LAUNCH_CHECK();
                 }
                 num_tasks *= 2;
 
@@ -845,7 +851,7 @@ namespace hirschberg_viterbi {
             int num_blocks = (num_tasks+tasks_per_block-1) / tasks_per_block;
             _normal_viterbi_kernel<backtrack_t, scalar_t, target_t, true>
                 <<<num_blocks, config.leaf_threads, 0, stream>>>(cur_pool);
-            STD_CUDA_CHECK(cudaGetLastError());
+            STD_CUDA_KERNEL_LAUNCH_CHECK();
         };
 
         switch (compute_major*10+compute_minor) {
