@@ -13,6 +13,7 @@
 #include <torch/headeronly/util/shim_utils.h>
 
 #include <cstdint>
+#include <exception>
 
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -59,6 +60,35 @@ namespace hirschberg_viterbi {
     __host__ __device__ void align_up_address(T*& addr) {
         align_up_address<alignof(S)>(addr);
     }
+
+    // Declare after the host buffers and before submitting their copies.
+    struct stream_event_scope_sync {
+        cudaStream_t stream_;
+        cudaEvent_t event_ = nullptr;
+
+        explicit stream_event_scope_sync(cudaStream_t stream) : stream_(stream) {
+            STD_CUDA_CHECK(cudaEventCreateWithFlags(&event_, cudaEventDisableTiming));
+        }
+
+        stream_event_scope_sync(const stream_event_scope_sync&) = delete;
+        stream_event_scope_sync& operator=(const stream_event_scope_sync&) = delete;
+
+        ~stream_event_scope_sync() noexcept {
+            if (std::uncaught_exceptions() != 0) {
+                (void)cudaStreamSynchronize(stream_);
+            }
+            else (void)cudaEventSynchronize(event_);
+            (void)cudaEventDestroy(event_);
+        }
+
+        void record() {
+            STD_CUDA_CHECK(cudaEventRecord(event_, stream_));
+        }
+
+        void synchronize() {
+            STD_CUDA_CHECK(cudaEventSynchronize(event_));
+        }
+    };
 
     // will need a new backtracking data structure that handles pooled device memory
     struct bt_full_byte_device {

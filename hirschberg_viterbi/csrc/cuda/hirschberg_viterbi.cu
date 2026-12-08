@@ -200,7 +200,6 @@ namespace hirschberg_viterbi {
             .capacity = 1
         };
 
-        copy_cuda(pool, &seed_pool, cudaMemcpyHostToDevice, stream);
 
         task_t task{
             .logits_ptr = logits.mutable_data_ptr<scalar_t>(),
@@ -219,7 +218,12 @@ namespace hirschberg_viterbi {
             .data2 = nullptr
         };
 
-        copy_cuda(pool->data(), &task, cudaMemcpyHostToDevice, stream);
+        stream_event_scope_sync last_copy(stream);
+
+        copy_cuda(pool, &seed_pool, cudaMemcpyHostToDevice, stream, false);
+        copy_cuda(pool->data(), &task, cudaMemcpyHostToDevice, stream, false);
+
+        last_copy.record();
 
         // record a cuda event and wait for only it to flush out all copies
 
@@ -787,11 +791,12 @@ namespace hirschberg_viterbi {
             .capacity = max_tasks
         };
 
-        copy_cuda(next_pool, &seed_pool, cudaMemcpyHostToDevice, stream);
-        copy_cuda(basecase_pool, &seed_pool, cudaMemcpyHostToDevice, stream);
         
-        seed_pool.num_tasks = 1;
-        copy_cuda(cur_pool, &seed_pool, cudaMemcpyHostToDevice, stream);
+        pool_t seed_pool_2{
+            .num_tasks = 1,
+            .capacity = max_tasks
+        };
+
 
         task_t task{
             .logits_ptr = logits.mutable_data_ptr<scalar_t>(),
@@ -805,16 +810,25 @@ namespace hirschberg_viterbi {
             .max_width = max_width,
         };
 
+        int num_tasks = 1;
+        int end_tasks = 0;
+        int next_tasks = 0;
+
+        stream_event_scope_sync last_copy(stream);
+
         // copy the seed task over the the current pool
-        copy_cuda(cur_pool->data(), &task, cudaMemcpyHostToDevice, stream);
+
+        copy_cuda(next_pool, &seed_pool, cudaMemcpyHostToDevice, stream, false);
+        copy_cuda(basecase_pool, &seed_pool, cudaMemcpyHostToDevice, stream, false);
+        copy_cuda(cur_pool, &seed_pool_2, cudaMemcpyHostToDevice, stream, false);
+        copy_cuda(cur_pool->data(), &task, cudaMemcpyHostToDevice, stream, false);
+        last_copy.record();
 
         // loop until everything is solved now
 
         // number of tasks will double each time until we are close to stopping
 
         auto launch = [&]<hirschberg_launch_config config>() {
-            int num_tasks = 1;
-            int end_tasks = 0;
             for (int width=logits_right; num_tasks && width>14; width>>=1) {
                 reshard_memory<task_t, alignment_type::hirschberg_viterbi>(cur_pool, data, branching_tasks, stream, num_tasks);
                 if (config.crossover*num_tasks < num_sms && width >= config.min_segment_width) {
@@ -834,8 +848,11 @@ namespace hirschberg_viterbi {
 
                 // around 64 is where I expect most to be
                 if (width < 128 && max_tasks > 10*num_sms) {
-                    int next_tasks = 0;
+                    // needed before I overwrite next_tasks
+                    last_copy.synchronize();
+                    next_tasks = 0;
                     filter_basecases(next_pool, num_tasks, cur_pool, next_tasks, basecase_pool, end_tasks, stream);
+                    last_copy.record();
                     num_tasks = next_tasks;
                 }
                 else swap(cur_pool, next_pool);

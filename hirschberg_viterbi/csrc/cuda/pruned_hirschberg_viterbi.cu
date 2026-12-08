@@ -558,8 +558,12 @@ namespace hirschberg_viterbi {
             .data2 = nullptr,
         };
 
-        copy_cuda(pool, &seed_pool, cudaMemcpyHostToDevice, stream);
-        copy_cuda(pool->data(), &task, cudaMemcpyHostToDevice, stream);
+        stream_event_scope_sync last_copy(stream);
+
+        copy_cuda(pool, &seed_pool, cudaMemcpyHostToDevice, stream, false);
+        copy_cuda(pool->data(), &task, cudaMemcpyHostToDevice, stream, false);
+
+        last_copy.record();
 
         int num_threads = clamp((max_width + 31)&~int{31}, 32, 1024);
         _pruned_normal_viterbi_kernel<scalar_t, target_t><<<1, num_threads, 0, stream>>>(pool, bounds);
@@ -614,11 +618,15 @@ namespace hirschberg_viterbi {
             .max_width = text_right,
         };
 
-        copy_cuda(cur_pool, &seed_pool, cudaMemcpyHostToDevice, stream);
-        copy_cuda(cur_pool->data(), &task, cudaMemcpyHostToDevice, stream);
+        int num_tasks = 1, end_tasks = 0, next_tasks = 0;
+
+        stream_event_scope_sync last_copy(stream);
+
+        copy_cuda(cur_pool, &seed_pool, cudaMemcpyHostToDevice, stream, false);
+        copy_cuda(cur_pool->data(), &task, cudaMemcpyHostToDevice, stream, false);
+        last_copy.record();
 
         auto launch = [&]<hirschberg_launch_config config>() {
-            int num_tasks = 1, end_tasks=0;
             for (int width=logits_right; num_tasks && width>14; width>>=1) {
                 clip_task_bounds(cur_pool, bounds, num_tasks, width, stream);
                 reshard_memory<task_t, alignment_type::hirschberg_viterbi>(cur_pool, data, branching_tasks, stream, num_tasks, true);
@@ -640,8 +648,10 @@ namespace hirschberg_viterbi {
                 num_tasks *= 2;
 
                 if (width < 128 && max_tasks > 10*num_sms) {
-                    int next_tasks = 0;
+                    last_copy.synchronize();
+                    next_tasks = 0;
                     filter_basecases(next_pool, num_tasks, cur_pool, next_tasks, basecase_pool, end_tasks, stream);
+                    last_copy.record();
                     num_tasks = next_tasks;
                 }
                 else swap(cur_pool, next_pool);

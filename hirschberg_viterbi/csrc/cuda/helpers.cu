@@ -393,8 +393,8 @@ namespace hirschberg_viterbi {
 
         // copy the sizes into the buffer again
         // this is a bottleneck
-        copy_cuda(&basecase_pool->num_tasks, &basecase_tasks, cudaMemcpyHostToDevice, stream);
-        copy_cuda(&output_pool->num_tasks, &output_tasks, cudaMemcpyHostToDevice, stream);
+        copy_cuda(&basecase_pool->num_tasks, &basecase_tasks, cudaMemcpyHostToDevice, stream, false);
+        copy_cuda(&output_pool->num_tasks, &output_tasks, cudaMemcpyHostToDevice, stream, false);
         
     }
 
