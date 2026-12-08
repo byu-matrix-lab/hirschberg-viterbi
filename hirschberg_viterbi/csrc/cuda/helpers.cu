@@ -19,7 +19,7 @@
 #include <thrust/iterator/iterator_facade.h>
 #include <thrust/iterator/transform_iterator.h>
 #include <thrust/iterator/counting_iterator.h>
-#include <thrust/execution_policy.h>
+#include <thrust/system/cuda/execution_policy.h>
 #include <thrust/partition.h>
 #include <cstddef>
 
@@ -33,31 +33,6 @@ using torch::headeronly::DeviceType;
 using namespace std;
 
 namespace hirschberg_viterbi {
-
-    // maybe remove print helpers, I don't know how helpful they are or what format I would want them to take
-
-    template<typename T>
-    void print_flat_cpu_pointer(T* const data, int64_t n, int64_t offset) {
-        for (int i=0;i<n;++i) cout << data[offset+i] << ' ';
-        cout << endl;
-    }
-
-    // maybe add a print flat cuda pointer here too that will make a copy for me
-
-    void print_flat_tensor(const Tensor& data, int64_t n=-1, int64_t offset=0) {
-        if (n == -1) n = data.numel();
-        auto cpu_device = torch::stable::Device("cpu");
-        // this could be done in one to() call
-        auto cont = torch::stable::contiguous(torch::stable::to(data, cpu_device));
-
-        if (cont.scalar_type() == torch::headeronly::ScalarType::Double) {
-            print_flat_cpu_pointer(cont.const_data_ptr<double>(), n, offset);
-        } else if (cont.scalar_type() == torch::headeronly::ScalarType::Float) {
-            print_flat_cpu_pointer(cont.const_data_ptr<float>(), n, offset);
-        } else if (cont.scalar_type() == torch::headeronly::ScalarType::Int) {
-            print_flat_cpu_pointer(cont.const_data_ptr<int32_t>(), n, offset);
-        }
-    }
 
     template<typename target_t>
     __global__ void add_blanks_kernel(target_t* ans, target_t* const view, int n, target_t blank) {
@@ -97,7 +72,8 @@ namespace hirschberg_viterbi {
 
         int num_blocks = (n+255)/256;
 
-        add_blanks_kernel<target_t><<<num_blocks, 256>>>(ans, (target_t*)targ_view, n, blank);
+        const auto stream = get_torch_cuda_stream(targets.get_device_index());
+        add_blanks_kernel<target_t><<<num_blocks, 256, 0, stream>>>(ans, (target_t*)targ_view, n, blank);
 
         n-=4;
 
@@ -165,17 +141,15 @@ namespace hirschberg_viterbi {
         // consider using a tensor holder here for consistency
         auto res_device_holder = make_cuda_unique<check_target_response>(1);
 
-        check_targets_kernel<target_t><<<1, 1024>>>(targ_pointer, targets.size(0), charset_size, blank, res_device_holder.get());
+        const auto stream = get_torch_cuda_stream(targets.get_device_index());
+        check_targets_kernel<target_t><<<1, 1024, 0, stream>>>(targ_pointer, targets.size(0), charset_size, blank, res_device_holder.get());
 
         // TODO: propagate these error checkers through all of the cuda
-        auto err = cudaGetLastError();
+        const auto err = cudaGetLastError();
         STD_TORCH_CHECK(err == cudaSuccess, "check_targets launch failed: ", cudaGetErrorString(err));
 
         check_target_response res;
-        err = cudaMemcpy(&res, res_device_holder.get(), sizeof(check_target_response), cudaMemcpyDeviceToHost);
-
-        STD_TORCH_CHECK(err == cudaSuccess,
-                        "check_targets result copy failed: ", cudaGetErrorString(err));
+        copy_cuda(&res, res_device_holder.get(), cudaMemcpyDeviceToHost, stream);
         
         if (res.bad_ind < targets.size(0)) {
             STD_TORCH_CHECK(res.bad_val != blank, "Blank should not occur in targets (index ", res.bad_ind,")");
@@ -290,7 +264,8 @@ namespace hirschberg_viterbi {
     >;
 
     template<typename task_t, alignment_type tag, typename backtrack_t>
-    void reshard_memory(task_pool<task_t>* tasks, uint8_t* mem_pool, size_t mem_size, int n, bool pad_both_sides) {
+    void reshard_memory(task_pool<task_t>* tasks, uint8_t* mem_pool, size_t mem_size,
+                        cudaStream_t stream, int n, bool pad_both_sides) {
         // add path where it copies the size from device if not included
         assert(n != -1);
 
@@ -302,13 +277,13 @@ namespace hirschberg_viterbi {
         // // d_tasks points to the first task in device memory.
         iterator_t it(thrust::counting_iterator<size_t>{0}, maker_t{tasks->data(), mem_pool, mem_size, pad_both_sides});
 
-        auto err = cub::DeviceScan::ExclusiveSum(mem_pool, mem_size, it, it, n);
+        auto err = cub::DeviceScan::ExclusiveSum(mem_pool, mem_size, it, it, n, stream);
 
         STD_TORCH_CHECK(err == cudaSuccess, "failed to partition memory pool between tasks", cudaGetErrorString(err));
     }
 
     template<typename task_t, alignment_type tag, typename backtrack_t>
-    size_t compute_reshard_memory_space(int n) {
+    size_t compute_reshard_memory_space(int n, cudaStream_t stream) {
 
         using iterator_t = MemoryScanIterator<task_t, tag, backtrack_t>;
         using maker_t = MakeMemoryRef<task_t, tag, backtrack_t>;
@@ -318,7 +293,7 @@ namespace hirschberg_viterbi {
 
         size_t ans = 0;
 
-        auto err = cub::DeviceScan::ExclusiveSum(nullptr, ans, it, it, n);
+        auto err = cub::DeviceScan::ExclusiveSum(nullptr, ans, it, it, n, stream);
 
         // TODO: add more of these
         STD_TORCH_CHECK(err == cudaSuccess, "failed to compute memory needed for partitioning kernel", cudaGetErrorString(err));
@@ -333,6 +308,7 @@ namespace hirschberg_viterbi {
         task_pool<alignment_task<double, int32_t>>* tasks,
         uint8_t* mem_pool,
         size_t mem_size,
+        cudaStream_t stream,
         int n,
         bool pad_both_sides);
 
@@ -343,6 +319,7 @@ namespace hirschberg_viterbi {
         task_pool<alignment_task<float, int32_t>>* tasks,
         uint8_t* mem_pool,
         size_t mem_size,
+        cudaStream_t stream,
         int n,
         bool pad_both_sides);
 
@@ -352,6 +329,7 @@ namespace hirschberg_viterbi {
         task_pool<alignment_task<double, int32_t>>* tasks,
         uint8_t* mem_pool,
         size_t mem_size,
+        cudaStream_t stream,
         int n,
         bool pad_both_sides);
 
@@ -361,26 +339,27 @@ namespace hirschberg_viterbi {
         task_pool<alignment_task<float, int32_t>>* tasks,
         uint8_t* mem_pool,
         size_t mem_size,
+        cudaStream_t stream,
         int n,
         bool pad_both_sides);
 
     template size_t compute_reshard_memory_space<
             alignment_task<double, int32_t>,
-            alignment_type::hirschberg_viterbi>(int n);
+            alignment_type::hirschberg_viterbi>(int n, cudaStream_t stream);
 
     template size_t compute_reshard_memory_space<
             alignment_task<double, int32_t>,
             alignment_type::viterbi,
-            bt_full_byte_device>(int n);
+            bt_full_byte_device>(int n, cudaStream_t stream);
 
     template size_t compute_reshard_memory_space<
             alignment_task<float, int32_t>,
-            alignment_type::hirschberg_viterbi>(int n);
+            alignment_type::hirschberg_viterbi>(int n, cudaStream_t stream);
 
     template size_t compute_reshard_memory_space<
             alignment_task<float, int32_t>,
             alignment_type::viterbi,
-            bt_full_byte_device>(int n);
+            bt_full_byte_device>(int n, cudaStream_t stream);
 
     template<typename task_t>
     struct is_basecase {
@@ -397,7 +376,8 @@ namespace hirschberg_viterbi {
         task_pool<task_t>* output_pool,
         int& output_tasks,
         task_pool<task_t>* basecase_pool,
-        int& basecase_tasks) {
+        int& basecase_tasks,
+        cudaStream_t stream) {
 
         // filter any tasks with a width <= 32 to the basecase pool
         // maybe keep them them in the normal pool if they are really long (and would benefit from a bidirectional approach)
@@ -405,9 +385,7 @@ namespace hirschberg_viterbi {
         // returns the size of both
 
         auto ends = thrust::partition_copy(
-            // TODO: this needs to run on the stream
-            // thrust::cuda::par.on(stream),
-            thrust::device,
+            thrust::cuda::par.on(stream),
             input_pool->data(), input_pool->data() + input_tasks,
             basecase_pool->data() + basecase_tasks, output_pool->data() + output_tasks,
             is_basecase<task_t>{});
@@ -417,8 +395,8 @@ namespace hirschberg_viterbi {
 
         // copy the sizes into the buffer again
         // this is a bottleneck
-        cudaMemcpy(&basecase_pool->num_tasks, &basecase_tasks, sizeof(int), cudaMemcpyHostToDevice);
-        cudaMemcpy(&output_pool->num_tasks, &output_tasks, sizeof(int), cudaMemcpyHostToDevice);
+        copy_cuda(&basecase_pool->num_tasks, &basecase_tasks, cudaMemcpyHostToDevice, stream);
+        copy_cuda(&output_pool->num_tasks, &output_tasks, cudaMemcpyHostToDevice, stream);
         
     }
 
@@ -428,7 +406,8 @@ namespace hirschberg_viterbi {
         task_pool<alignment_task<double, int32_t>>* output_pool,
         int& output_tasks,
         task_pool<alignment_task<double, int32_t>>* basecase_pool,
-        int& basecase_tasks);
+        int& basecase_tasks,
+        cudaStream_t stream);
 
     template void filter_basecases(
         task_pool<alignment_task<float, int32_t>>* input_pool,
@@ -436,5 +415,6 @@ namespace hirschberg_viterbi {
         task_pool<alignment_task<float, int32_t>>* output_pool,
         int& output_tasks,
         task_pool<alignment_task<float, int32_t>>* basecase_pool,
-        int& basecase_tasks);
+        int& basecase_tasks,
+        cudaStream_t stream);
 };

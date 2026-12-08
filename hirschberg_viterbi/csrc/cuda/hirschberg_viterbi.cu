@@ -170,12 +170,11 @@ namespace hirschberg_viterbi {
         target_t* text,
         target_t* const ans,
         int logits_right,
-        int text_right) {
+        int text_right,
+        cudaStream_t stream) {
 
         using task_t = alignment_task<scalar_t, target_t>;
         using pool_t = task_pool<task_t>;
-
-        auto device_index = logits.get_device_index();
 
         int max_width = text_right;
         int step = (max_width + 2)*sizeof(scalar_t);
@@ -201,7 +200,7 @@ namespace hirschberg_viterbi {
             .capacity = 1
         };
 
-        cudaMemcpy(pool, &seed_pool, sizeof(pool_t), cudaMemcpyHostToDevice);
+        copy_cuda(pool, &seed_pool, cudaMemcpyHostToDevice, stream);
 
         task_t task{
             .logits_ptr = logits.mutable_data_ptr<scalar_t>(),
@@ -220,14 +219,17 @@ namespace hirschberg_viterbi {
             .data2 = nullptr
         };
 
-        cudaMemcpy(pool->data(), &task, sizeof(task_t), cudaMemcpyHostToDevice);
+        copy_cuda(pool->data(), &task, cudaMemcpyHostToDevice, stream);
+
+        // record a cuda event and wait for only it to flush out all copies
 
         // launch the kernel now
         // don't launch more threads than needed (round up to next multiple of 32)
         // cap at 1024 for newer gpus, but 512 for p100 and doubles
         // 1024 hits the register limit for the sms (can we make it a bit smaller) - make small changes to optimize double usage
         int num_threads = clamp((text_right + 1 + 31)&~int{31}, 32, 1024);
-        _normal_viterbi_kernel<backtrack_t, scalar_t, target_t><<<1, num_threads>>>(pool);
+        _normal_viterbi_kernel<backtrack_t, scalar_t, target_t><<<1, num_threads, 0, stream>>>(pool);
+        STD_CUDA_CHECK(cudaGetLastError());
     }
 
     template<typename scalar_t, typename target_t>
@@ -594,7 +596,8 @@ namespace hirschberg_viterbi {
         int num_tasks,
         int max_time_width,
         int num_sms,
-        int max_text_width) {
+        int max_text_width,
+        cudaStream_t stream) {
 
         static_assert(config.max_assign_per_block % config.segment_threads == 0);
 
@@ -605,7 +608,7 @@ namespace hirschberg_viterbi {
         num_blocks = std::max(1, num_blocks);
 
         // initialize the buffers
-        _segmented_initialization_kernel<scalar_t, target_t><<<dim3(num_tasks, 2, num_blocks), config.segment_threads>>>(tasks);
+        _segmented_initialization_kernel<scalar_t, target_t><<<dim3(num_tasks, 2, num_blocks), config.segment_threads, 0, stream>>>(tasks);
         
         // split is double counted, and we round up, hence +2
         int max_steps = (max_time_width+2)>>1;
@@ -615,14 +618,14 @@ namespace hirschberg_viterbi {
             int min_chunks = (reachable_width + config.max_assign_per_block-1) / config.max_assign_per_block;
             int split_blocks = min_chunks + (num_blocks-min_chunks%num_blocks)%num_blocks;
             _segmented_advance_kernel<scalar_t, target_t, config.steps_per_call, config.max_assign_per_block>
-                <<<dim3(num_tasks, 2, split_blocks), config.segment_threads>>>(tasks, step);
+                <<<dim3(num_tasks, 2, split_blocks), config.segment_threads, 0, stream>>>(tasks, step);
             
             step+=config.steps_per_call;
 
             if constexpr (std::is_same_v<scalar_t, float> && RESCALE_MAX_FREQ!=-1) {
                 if (step % RESCALE_MAX_FREQ < config.steps_per_call) {
                     // consider a device reduce operation if reasonable
-                    _rescale_max_for_segmented<scalar_t, target_t, config.steps_per_call><<<dim3(num_tasks, 2, 1), 1024>>>(tasks, step);
+                    _rescale_max_for_segmented<scalar_t, target_t, config.steps_per_call><<<dim3(num_tasks, 2, 1), 1024, 0, stream>>>(tasks, step);
                 }
             }
 
@@ -712,7 +715,8 @@ namespace hirschberg_viterbi {
         target_t* text,
         target_t* const ans,
         int logits_right,
-        int text_right) {
+        int text_right,
+        cudaStream_t stream) {
             
         using task_t = alignment_task<scalar_t, target_t>;
         using pool_t = task_pool<task_t>;
@@ -751,8 +755,8 @@ namespace hirschberg_viterbi {
 
         // can these be different, or will they be the same?
         // I might not need to make two calls here
-        branching_tasks = max(branching_tasks, compute_reshard_memory_space<task_t, alignment_type::viterbi, backtrack_t>(max_tasks));
-        branching_tasks = max(branching_tasks, compute_reshard_memory_space<task_t, alignment_type::hirschberg_viterbi>(max_tasks));
+        branching_tasks = max(branching_tasks, compute_reshard_memory_space<task_t, alignment_type::viterbi, backtrack_t>(max_tasks, stream));
+        branching_tasks = max(branching_tasks, compute_reshard_memory_space<task_t, alignment_type::hirschberg_viterbi>(max_tasks, stream));
 
         mem_needed += branching_tasks;
 
@@ -780,11 +784,11 @@ namespace hirschberg_viterbi {
             .capacity = max_tasks
         };
 
-        cudaMemcpy(next_pool, &seed_pool, sizeof(pool_t), cudaMemcpyHostToDevice);
-        cudaMemcpy(basecase_pool, &seed_pool, sizeof(pool_t), cudaMemcpyHostToDevice);
+        copy_cuda(next_pool, &seed_pool, cudaMemcpyHostToDevice, stream);
+        copy_cuda(basecase_pool, &seed_pool, cudaMemcpyHostToDevice, stream);
         
         seed_pool.num_tasks = 1;
-        cudaMemcpy(cur_pool, &seed_pool, sizeof(pool_t), cudaMemcpyHostToDevice);
+        copy_cuda(cur_pool, &seed_pool, cudaMemcpyHostToDevice, stream);
 
         task_t task{
             .logits_ptr = logits.mutable_data_ptr<scalar_t>(),
@@ -799,7 +803,7 @@ namespace hirschberg_viterbi {
         };
 
         // copy the seed task over the the current pool
-        cudaMemcpy(cur_pool->data(), &task, sizeof(task_t), cudaMemcpyHostToDevice);
+        copy_cuda(cur_pool->data(), &task, cudaMemcpyHostToDevice, stream);
 
         // loop until everything is solved now
 
@@ -809,23 +813,23 @@ namespace hirschberg_viterbi {
             int num_tasks = 1;
             int end_tasks = 0;
             for (int width=logits_right; num_tasks && width>14; width>>=1) {
-                reshard_memory<task_t, alignment_type::hirschberg_viterbi>(cur_pool, data, branching_tasks, num_tasks);
+                reshard_memory<task_t, alignment_type::hirschberg_viterbi>(cur_pool, data, branching_tasks, stream, num_tasks);
                 if (config.crossover*num_tasks < num_sms && width >= config.min_segment_width) {
-                    _segmented_hirschberg_viterbi_prework<scalar_t, target_t, config>(cur_pool, num_tasks, width, num_sms, text_right);
+                    _segmented_hirschberg_viterbi_prework<scalar_t, target_t, config>(cur_pool, num_tasks, width, num_sms, text_right, stream);
                     _hirshberg_viterbi_postwork_kernel<scalar_t, target_t, config.steps_per_call, config.postwork_threads>
-                        <<<num_tasks, config.postwork_threads>>>(cur_pool, next_pool);
+                        <<<num_tasks, config.postwork_threads, 0, stream>>>(cur_pool, next_pool);
                 } else {
                     int prework_threads = width <= 1024 ? config.short_prework_threads : 1024;
-                    _hirshberg_viterbi_prework_kernel<scalar_t, target_t><<<2*num_tasks, prework_threads>>>(cur_pool);
+                    _hirshberg_viterbi_prework_kernel<scalar_t, target_t><<<2*num_tasks, prework_threads, 0, stream>>>(cur_pool);
                     _hirshberg_viterbi_postwork_kernel<scalar_t, target_t, 1, config.postwork_threads>
-                        <<<num_tasks, config.postwork_threads>>>(cur_pool, next_pool);
+                        <<<num_tasks, config.postwork_threads, 0, stream>>>(cur_pool, next_pool);
                 }
                 num_tasks *= 2;
 
                 // around 64 is where I expect most to be
                 if (width < 128 && max_tasks > 10*num_sms) {
                     int next_tasks = 0;
-                    filter_basecases(next_pool, num_tasks, cur_pool, next_tasks, basecase_pool, end_tasks);
+                    filter_basecases(next_pool, num_tasks, cur_pool, next_tasks, basecase_pool, end_tasks, stream);
                     num_tasks = next_tasks;
                 }
                 else swap(cur_pool, next_pool);
@@ -836,11 +840,12 @@ namespace hirschberg_viterbi {
                 swap(cur_pool, basecase_pool);
             }
 
-            reshard_memory<task_t, alignment_type::viterbi, backtrack_t>(cur_pool, data, branching_tasks, num_tasks);
+            reshard_memory<task_t, alignment_type::viterbi, backtrack_t>(cur_pool, data, branching_tasks, stream, num_tasks);
             constexpr int tasks_per_block = config.leaf_threads/32;
             int num_blocks = (num_tasks+tasks_per_block-1) / tasks_per_block;
             _normal_viterbi_kernel<backtrack_t, scalar_t, target_t, true>
-                <<<num_blocks, config.leaf_threads>>>(cur_pool);
+                <<<num_blocks, config.leaf_threads, 0, stream>>>(cur_pool);
+            STD_CUDA_CHECK(cudaGetLastError());
         };
 
         switch (compute_major*10+compute_minor) {
@@ -873,6 +878,7 @@ namespace hirschberg_viterbi {
 
         auto [text_holder, text_len, cont_log_probs, ans] =
             common_setup<DeviceType::CUDA, int32_t>(log_probs, targets, blank);
+        const auto stream = get_torch_cuda_stream(log_probs.get_device_index());
 
         auto text = text_holder.mutable_data_ptr<int32_t>()+2;
 
@@ -882,7 +888,8 @@ namespace hirschberg_viterbi {
                 text,
                 ans.mutable_data_ptr<int32_t>(),
                 cont_log_probs.size(0),
-                text_len
+                text_len,
+                stream
             );
         };
 
@@ -905,6 +912,7 @@ namespace hirschberg_viterbi {
         
         auto [text_holder, text_len, cont_log_probs, ans] =
             common_setup<DeviceType::CUDA, int32_t>(log_probs, targets, blank);
+        const auto stream = get_torch_cuda_stream(log_probs.get_device_index());
 
         auto text = text_holder.mutable_data_ptr<int32_t>()+2;
 
@@ -914,7 +922,8 @@ namespace hirschberg_viterbi {
                 text,
                 ans.mutable_data_ptr<int32_t>(),
                 cont_log_probs.size(0),
-                text_len
+                text_len,
+                stream
             );
         };
 

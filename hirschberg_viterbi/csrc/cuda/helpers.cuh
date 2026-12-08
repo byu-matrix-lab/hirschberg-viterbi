@@ -3,6 +3,7 @@
 
 #include <torch/csrc/stable/accelerator.h>
 #include <torch/csrc/stable/library.h>
+#include <torch/csrc/stable/macros.h>
 #include <torch/csrc/stable/ops.h>
 #include <torch/csrc/stable/tensor.h>
 #include <torch/csrc/stable/c/shim.h>
@@ -231,17 +232,26 @@ namespace hirschberg_viterbi {
     template<typename task_t, alignment_type tag, typename backtrack_t = void>
     void reshard_memory(
         task_pool<task_t>* tasks, uint8_t* mem_pool, size_t mem_size,
-        int n = -1, bool pad_both_sides = false);
+        cudaStream_t stream, int n, bool pad_both_sides = false);
 
     template<typename task_t, alignment_type tag, typename backtrack_t = void>
-    size_t compute_reshard_memory_space(int n);
+    size_t compute_reshard_memory_space(int n, cudaStream_t stream);
 
-    // TODO: add this to all operations
     inline cudaStream_t get_torch_cuda_stream(int32_t device_index) {
         void* stream = nullptr;
         TORCH_ERROR_CODE_CHECK(
             aoti_torch_get_current_cuda_stream(device_index, &stream));
         return static_cast<cudaStream_t>(stream);
+    }
+
+    // When synchronize is false, keep both buffers alive and wait before reusing them.
+    template<typename T>
+    void copy_cuda(T* destination, const T* source, cudaMemcpyKind direction,
+                   cudaStream_t stream, bool synchronize = true) {
+        STD_CUDA_CHECK(cudaMemcpyAsync(destination, source, sizeof(T), direction, stream));
+        if (synchronize) {
+            STD_CUDA_CHECK(cudaStreamSynchronize(stream));
+        }
     }
 
     __host__ int compute_max_tasks(int logits_length);
@@ -253,5 +263,6 @@ namespace hirschberg_viterbi {
         task_pool<task_t>* output_pool,
         int& output_tasks,
         task_pool<task_t>* basecase_pool,
-        int& basecase_tasks);
+        int& basecase_tasks,
+        cudaStream_t stream);
 };
