@@ -19,6 +19,8 @@
 #include <thrust/iterator/iterator_facade.h>
 #include <thrust/iterator/transform_iterator.h>
 #include <thrust/iterator/counting_iterator.h>
+#include <thrust/execution_policy.h>
+#include <thrust/partition.h>
 #include <cstddef>
 
 #include "../helpers.h"
@@ -201,11 +203,11 @@ namespace hirschberg_viterbi {
     
     __host__ int compute_max_tasks(int logits_length) {
         int ans = 0;
-        // 15 logits can have at most 2*15+1 text positions
+        // 14 logits can have at most 2*14+3 text positions (including the end points)
         // this ensures the alignment will fit in a single warp
-        // repeatedly - 1 divide by 2, rounding up, until 15 is reached
+        // repeatedly - 1 divide by 2, rounding up, until 14 is reached
         // -1 and round up cancel out
-        while (logits_length > 15) ++ans, logits_length = (logits_length)>>1;
+        while (logits_length > 14) ++ans, logits_length = (logits_length)>>1;
         return 1<<ans;
     }
 
@@ -380,4 +382,59 @@ namespace hirschberg_viterbi {
             alignment_type::viterbi,
             bt_full_byte_device>(int n);
 
+    template<typename task_t>
+    struct is_basecase {
+        __host__ __device__
+        bool operator()(const task_t& task) const {
+            return task.max_width <= 32 && (task.logits_right - task.logits_left) <= 512;
+        }
+    };
+
+    template<typename task_t>
+    void filter_basecases(
+        task_pool<task_t>* input_pool,
+        int input_tasks,
+        task_pool<task_t>* output_pool,
+        int& output_tasks,
+        task_pool<task_t>* basecase_pool,
+        int& basecase_tasks) {
+
+        // filter any tasks with a width <= 32 to the basecase pool
+        // maybe keep them them in the normal pool if they are really long (and would benefit from a bidirectional approach)
+        // thrust::partition_copy
+        // returns the size of both
+
+        auto ends = thrust::partition_copy(
+            // TODO: this needs to run on the stream
+            // thrust::cuda::par.on(stream),
+            thrust::device,
+            input_pool->data(), input_pool->data() + input_tasks,
+            basecase_pool->data() + basecase_tasks, output_pool->data() + output_tasks,
+            is_basecase<task_t>{});
+
+        basecase_tasks = ends.first - basecase_pool->data();
+        output_tasks = ends.second - output_pool->data();
+
+        // copy the sizes into the buffer again
+        // this is a bottleneck
+        cudaMemcpy(&basecase_pool->num_tasks, &basecase_tasks, sizeof(int), cudaMemcpyHostToDevice);
+        cudaMemcpy(&output_pool->num_tasks, &output_tasks, sizeof(int), cudaMemcpyHostToDevice);
+        
+    }
+
+    template void filter_basecases(
+        task_pool<alignment_task<double, int32_t>>* input_pool,
+        int intput_tasks,
+        task_pool<alignment_task<double, int32_t>>* output_pool,
+        int& output_tasks,
+        task_pool<alignment_task<double, int32_t>>* basecase_pool,
+        int& basecase_tasks);
+
+    template void filter_basecases(
+        task_pool<alignment_task<float, int32_t>>* input_pool,
+        int intput_tasks,
+        task_pool<alignment_task<float, int32_t>>* output_pool,
+        int& output_tasks,
+        task_pool<alignment_task<float, int32_t>>* basecase_pool,
+        int& basecase_tasks);
 };

@@ -28,6 +28,23 @@ namespace hirschberg_viterbi {
         hirschberg_viterbi
     };
 
+    struct hirschberg_launch_config {
+        int steps_per_call = 32;
+        int max_assign_per_block = 512;
+        int segment_threads = 128;
+        int postwork_threads = 128;
+        int short_prework_threads = 256;
+        // Threads per base-case block. Each warp solves one task.
+        int leaf_threads = 128;
+        // Cap pruned segmented blocks per task direction at grid_waves times the grid rounding multiple.
+        // Blocks loop over extra tiles. Zero disables the cap.
+        int grid_waves = 0;
+        // Use segmented prework only when crossover * num_tasks < num_sms.
+        int crossover = 2;
+        // Minimum level width in logits for segmented prework. Zero disables the minimum.
+        int min_segment_width = 0;
+    };
+
     // rounds up an address to 128-bytes
     // I think this might avoid cache conflicts between sms
     // but I would want to profile it (against a no-op version)
@@ -228,4 +245,13 @@ namespace hirschberg_viterbi {
     }
 
     __host__ int compute_max_tasks(int logits_length);
+
+    template<typename task_t>
+    void filter_basecases(
+        task_pool<task_t>* input_pool,
+        int input_tasks,
+        task_pool<task_t>* output_pool,
+        int& output_tasks,
+        task_pool<task_t>* basecase_pool,
+        int& basecase_tasks);
 };
